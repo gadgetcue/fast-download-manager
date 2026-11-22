@@ -1,13 +1,11 @@
 # Builds the single-file installers for all three platforms.
-# Push a tag like v0.1.0 (or run it manually) to get:
+# Run it manually (Actions > release > Run workflow) to get:
 #   Windows: Fast-Download-Manager-Setup.exe   (self-installing, per-user, no admin)
 #   macOS:   Fast-Download-Manager.dmg         (universal: Apple silicon + Intel)
 #   Linux:   Fast-Download-Manager-Setup-x86_64 (self-installing, per-user)
 name: release
 on:
   workflow_dispatch:
-  push:
-    tags: ["v*"]
 
 jobs:
   windows:
