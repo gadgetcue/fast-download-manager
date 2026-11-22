@@ -1,0 +1,57 @@
+# Builds the single-file installers for all three platforms.
+# Push a tag like v0.1.0 (or run it manually) to get:
+#   Windows: Fast-Download-Manager-Setup.exe   (self-installing, per-user, no admin)
+#   macOS:   Fast-Download-Manager.dmg         (universal: Apple silicon + Intel)
+#   Linux:   Fast-Download-Manager-Setup-x86_64 (self-installing, per-user)
+name: release
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --release
+      - run: cargo build --release
+      - run: |
+          mkdir dist
+          copy target\release\fast-download-manager.exe "dist\Fast-Download-Manager-Setup.exe"
+        shell: cmd
+      - uses: actions/upload-artifact@v4
+        with: { name: windows, path: dist/* }
+
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with: { targets: "aarch64-apple-darwin,x86_64-apple-darwin" }
+      - run: cargo test --release
+      - run: |
+          cargo build --release --target aarch64-apple-darwin
+          cargo build --release --target x86_64-apple-darwin
+          lipo -create -output fast-download-manager \
+            target/aarch64-apple-darwin/release/fast-download-manager \
+            target/x86_64-apple-darwin/release/fast-download-manager
+          packaging/macos/make-dmg.sh fast-download-manager dist
+      - uses: actions/upload-artifact@v4
+        with: { name: macos, path: dist/* }
+
+  linux:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev
+      - run: cargo test --release
+      - run: cargo build --release
+      - run: |
+          mkdir -p dist
+          cp target/release/fast-download-manager dist/Fast-Download-Manager-Setup-x86_64
+          chmod +x dist/Fast-Download-Manager-Setup-x86_64
+      - uses: actions/upload-artifact@v4
+        with: { name: linux, path: dist/* }

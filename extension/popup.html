@@ -1,0 +1,40 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  :root { --bg:#fff; --fg:#1d1d1f; --sub:#6e6e73; --sep:#e5e5ea; --fill:#f2f2f7; --accent:#007aff; --green:#34c759; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#1e1e20; --fg:#f5f5f7; --sub:#98989d; --sep:#38383c; --fill:#2c2c2e; --accent:#0a84ff; --green:#30d158; } }
+  body { margin:0; width:300px; font:13px -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif; background:var(--bg); color:var(--fg); }
+  header { display:flex; align-items:center; gap:10px; padding:14px 16px 10px; }
+  header img { width:28px; height:28px; border-radius:7px; }
+  h1 { font-size:14px; margin:0; font-weight:600; }
+  #status { font-size:11.5px; color:var(--sub); }
+  .group { margin:6px 12px 12px; background:var(--fill); border-radius:10px; }
+  .row { display:flex; align-items:center; justify-content:space-between; gap:8px; padding:9px 12px; border-bottom:.5px solid var(--sep); }
+  .row:last-child { border-bottom:0; }
+  input[type=number], input[type=text] { width:90px; border:0; border-radius:6px; padding:4px 7px; background:var(--bg); color:var(--fg); font:inherit; text-align:right; }
+  .switch { position:relative; width:38px; height:22px; flex:none; }
+  .switch input { opacity:0; width:0; height:0; }
+  .switch span { position:absolute; inset:0; background:#c7c7cc; border-radius:11px; transition:.2s; cursor:pointer; }
+  .switch span::before { content:""; position:absolute; width:18px; height:18px; left:2px; top:2px; background:#fff; border-radius:50%; transition:.2s; box-shadow:0 1px 2px rgba(0,0,0,.25); }
+  .switch input:checked + span { background:var(--green); }
+  .switch input:checked + span::before { transform:translateX(16px); }
+  button { margin:0 12px 14px; width:calc(100% - 24px); border:0; border-radius:14px; padding:7px; font-weight:600; font-size:13px; font-family:inherit; background:var(--accent); color:#fff; cursor:pointer; }
+  button.secondary { background:var(--fill); color:var(--fg); font-weight:500; }
+  #grab { margin-bottom:8px; }
+</style>
+</head>
+<body>
+  <header><img src="icons/48.png" alt=""><div><h1>Fast Download Manager</h1><div id="status">Checking…</div></div></header>
+  <div class="group">
+    <div class="row"><span>Capture downloads</span><label class="switch"><input id="enabled" type="checkbox"><span></span></label></div>
+    <div class="row"><span>Show download button on videos</span><label class="switch"><input id="videoButton" type="checkbox"><span></span></label></div>
+    <div class="row"><span>Skip files smaller than (KB)</span><input id="minSizeKB" type="number" min="0"></div>
+    <div class="row"><span>Never capture</span><input id="skipExt" type="text" placeholder="html, json"></div>
+  </div>
+  <button id="grab">Download video / audio from this tab</button>
+  <button id="open" class="secondary">Open Fast Download Manager</button>
+  <script src="popup.js"></script>
+</body>
+</html>

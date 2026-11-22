@@ -1,0 +1,65 @@
+﻿[package]
+name = "fast-download-manager"
+version = "0.3.0"
+edition = "2024"
+description = "Fast Download Manager - a lightweight multi-connection download manager"
+license = "MIT"
+
+[[bin]]
+name = "fast-download-manager"
+path = "src/main.rs"
+
+[dependencies]
+arboard = { version = "3.7", default-features = false }
+chrono = { version = "0.4", features = ["serde", "clock"], default-features = false }
+crc32fast = "1.5.4"
+directories = "6"
+eframe = { version = "0.37", default-features = false, features = ["glow", "default_fonts", "x11", "wayland"] }
+flate2 = "1.1.11"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+if-addrs = "0.15.0"
+parking_lot = "0.13"
+percent-encoding = "2.3"
+raw-window-handle = "0.6"
+reqwest = { version = "0.12", default-features = false, features = ["stream", "http2"] }
+rfd = { version = "0.18", features = ["common-controls-v6"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "net", "io-util", "process"] }
+tiny-skia = { version = "0.11", default-features = false, features = ["std"] }
+url = "2.5"
+window-vibrancy = "0.8"
+zip = { version = "9.5.0", default-features = false, features = ["deflate"] }
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.55"
+tray-icon = "0.19"
+windows-sys = { version = "0.59", features = ["Win32_UI_Shell", "Win32_Graphics_Dwm", "Win32_Foundation", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_ProcessStatus", "Win32_System_Threading"] }
+
+# TLS: the OS stack on Windows (SChannel) and macOS (Security.framework);
+# rustls with the system certificate store on Linux, so the binary doesn't
+# depend on a particular libssl version.
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["native-tls"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+
+# Quick local builds (about 3x faster than release): cargo build --profile fast
+[profile.fast]
+inherits = "release"
+opt-level = 1
+lto = false
+codegen-units = 16
+incremental = true
+strip = false
+
+[target.'cfg(windows)'.build-dependencies]
+embed-resource = "3"

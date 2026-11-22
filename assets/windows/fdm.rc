@@ -1,0 +1,24 @@
+#include <winuser.h>
+1 ICON "icon.ico"
+1 RT_MANIFEST "app.manifest"
+1 VERSIONINFO
+FILEVERSION 0,3,0,0
+PRODUCTVERSION 0,3,0,0
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904B0"
+    BEGIN
+      VALUE "CompanyName", "Fast Download Manager"
+      VALUE "FileDescription", "Fast Download Manager"
+      VALUE "FileVersion", "0.3.0"
+      VALUE "ProductName", "Fast Download Manager"
+      VALUE "ProductVersion", "0.3.0"
+      VALUE "OriginalFilename", "fast-download-manager.exe"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x409, 1200
+  END
+END
