@@ -6,7 +6,7 @@
 //! use into the app's data folder, so the installer itself stays small. yt-dlp
 //! keeps itself up to date (sites change often).
 
-use crate::engine::Inner;
+use crate::engine::{Inner, Limiter};
 use crate::model::*;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -136,6 +136,22 @@ async fn fetch_to(
     dest: &Path,
     mut progress: impl FnMut(u64, Option<u64>),
 ) -> Result<(), String> {
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        match fetch_once(client, url, dest, &mut progress).await {
+            Err(_) if attempt < 4 => tokio::time::sleep(Duration::from_secs(2 * attempt)).await,
+            r => return r,
+        }
+    }
+}
+
+async fn fetch_once(
+    client: &reqwest::Client,
+    url: &str,
+    dest: &Path,
+    progress: &mut impl FnMut(u64, Option<u64>),
+) -> Result<(), String> {
     use futures_util::StreamExt;
     let resp = client.get(url).send().await.map_err(|e| e.to_string())?;
     if !resp.status().is_success() {
@@ -163,11 +179,15 @@ async fn fetch_to(
     Ok(())
 }
 
+/// Two video downloads starting together must not both write the same tool file.
+static SETUP: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// Make sure yt-dlp is present (downloading it the first time) and reasonably fresh.
 pub async fn ensure_ytdlp(inner: &Inner, mut status: impl FnMut(String)) -> Result<PathBuf, String> {
     let dir = tools_dir(inner.data_dir());
     let _ = std::fs::create_dir_all(&dir);
     let path = ytdlp_path(inner.data_dir());
+    let _setup = SETUP.lock().await;
     if !path.exists() {
         let asset = if cfg!(windows) {
             "yt-dlp.exe"
@@ -179,14 +199,14 @@ pub async fn ensure_ytdlp(inner: &Inner, mut status: impl FnMut(String)) -> Resu
             "yt-dlp_linux"
         };
         let url = format!("https://github.com/yt-dlp/yt-dlp/releases/latest/download/{asset}");
-        status("Setting up the video engine…".into());
+        status("Setting up video downloads (one-time)…".into());
         fetch_to(inner.http(), &url, &path, |g, t| {
             if let Some(t) = t {
-                status(format!("Setting up the video engine… {}%", g * 100 / t.max(1)));
+                status(format!("Setting up video downloads (one-time)… {}%", g * 100 / t.max(1)));
             }
         })
         .await
-        .map_err(|e| format!("Couldn't download yt-dlp: {e}"))?;
+        .map_err(|e| format!("Couldn't get the video download tool: {e}"))?;
         let _ = std::fs::write(dir.join("yt-dlp.updated"), chrono::Local::now().to_rfc3339());
     } else {
         // Self-update at most once a week, in the background.
@@ -225,6 +245,7 @@ fn ffmpeg_on_path() -> Option<PathBuf> {
 /// The folder containing ffmpeg (and ffprobe), downloading it on Windows/macOS if needed.
 pub async fn ensure_ffmpeg(inner: &Inner, mut status: impl FnMut(String)) -> Result<PathBuf, String> {
     let dir = tools_dir(inner.data_dir());
+    let _setup = SETUP.lock().await;
     if dir.join(exe("ffmpeg")).exists() && dir.join(exe("ffprobe")).exists() {
         return Ok(dir);
     }
@@ -247,14 +268,14 @@ pub async fn ensure_ffmpeg(inner: &Inner, mut status: impl FnMut(String)) -> Res
     };
     for (url, wanted) in archives {
         let zip_path = dir.join("ffmpeg-download.zip");
-        status("Setting up ffmpeg (one-time)…".into());
+        status("Setting up the video converter (one-time)…".into());
         fetch_to(inner.http(), url, &zip_path, |g, t| {
             if let Some(t) = t {
-                status(format!("Setting up ffmpeg (one-time)… {}%", g * 100 / t.max(1)));
+                status(format!("Setting up the video converter (one-time)… {}%", g * 100 / t.max(1)));
             }
         })
         .await
-        .map_err(|e| format!("Couldn't download ffmpeg: {e}"))?;
+        .map_err(|e| format!("Couldn't get the video converter: {e}"))?;
         let d2 = dir.clone();
         let zp = zip_path.clone();
         tokio::task::spawn_blocking(move || extract(&zp, &d2, &wanted))
@@ -298,6 +319,8 @@ fn cookie_args(browser: &str) -> Vec<String> {
 /// The shown message when a site wants a sign-in and nothing automatic worked.
 pub const SIGNIN_MSG: &str = "This needs you to be signed in, and the automatic options didn't work. Pick the browser you're signed in with under Settings › Video & Audio › Sign-in cookies (Firefox works best on Windows).";
 
+const UNREACHABLE_MSG: &str = "The site couldn't be reached (it may be blocked on this network).";
+
 /// How to talk to a site: which browser's cookies to use and any extractor options
 /// (for YouTube, which player mode to ask for).
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -326,6 +349,14 @@ fn is_signin(line: &str) -> bool {
     l.contains("sign in") || l.contains("--cookies") || l.contains("login required") || l.contains("logged-in") || l.contains("confirm you")
 }
 
+/// `Command::output`, ending the whole process tree if it is abandoned (timed out or cancelled).
+async fn output_of(mut cmd: tokio::process::Command) -> std::io::Result<std::process::Output> {
+    let child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    #[cfg(windows)]
+    let _tree = child.raw_handle().and_then(crate::platform::ProcessTree::adopt);
+    child.wait_with_output().await
+}
+
 async fn try_json(ytdlp: &Path, url: &str, s: &Strategy) -> Result<serde_json::Value, String> {
     let mut cmd = command(ytdlp);
     cmd.args(["-J", "--no-playlist", "--no-warnings", "--encoding", "utf-8"]).args(cookie_args(&s.cookies));
@@ -333,9 +364,9 @@ async fn try_json(ytdlp: &Path, url: &str, s: &Strategy) -> Result<serde_json::V
         cmd.args(["--extractor-args", e]);
     }
     cmd.arg(url);
-    let out = match tokio::time::timeout(Duration::from_secs(45), cmd.output()).await {
+    let out = match tokio::time::timeout(Duration::from_secs(45), output_of(cmd)).await {
         Ok(Ok(o)) => o,
-        Ok(Err(e)) => return Err(format!("Couldn't run yt-dlp: {e}")),
+        Ok(Err(e)) => return Err(format!("Couldn't run the video download tool: {e}")),
         Err(_) => return Err("The site took too long to answer (timed out)".into()),
     };
     if !out.status.success() {
@@ -343,7 +374,7 @@ async fn try_json(ytdlp: &Path, url: &str, s: &Strategy) -> Result<serde_json::V
         let line = err.lines().rev().find(|l| l.contains("ERROR")).unwrap_or(err.trim());
         return Err(line.to_string());
     }
-    serde_json::from_slice(&out.stdout).map_err(|_| "Unexpected answer from yt-dlp".to_string())
+    serde_json::from_slice(&out.stdout).map_err(|_| "The site gave an answer the app couldn't read".to_string())
 }
 
 /// Try the usual way first; if the site asks for a sign-in, try other YouTube player
@@ -422,7 +453,7 @@ fn clean_error(line: &str) -> String {
         return SIGNIN_MSG.into();
     }
     if low.contains("timed out") || low.contains("unable to download webpage") {
-        return "The site couldn't be reached (it may be blocked on this network).".into();
+        return UNREACHABLE_MSG.into();
     }
     let l = line.trim().trim_start_matches("ERROR:").trim();
     // "[youtube] abc: Sign in to confirm…" -> keep the human part
@@ -549,7 +580,12 @@ fn build_choices(v: &serde_json::Value, title: &str) -> Vec<MediaChoice> {
 
 /// Runs one media download with yt-dlp, reporting progress into the download.
 /// Returns Err(message) on failure. Cancellation = dropping the future (kills yt-dlp).
-pub async fn run(inner: Arc<Inner>, id: DownloadId, received: Arc<std::sync::atomic::AtomicU64>) -> Result<(), String> {
+pub async fn run(
+    inner: Arc<Inner>,
+    id: DownloadId,
+    received: Arc<std::sync::atomic::AtomicU64>,
+    limits: Vec<Arc<Limiter>>,
+) -> Result<(), String> {
     let (_url, base) = {
         let st = inner.state.lock();
         let d = st.get(id).ok_or("removed")?;
@@ -561,37 +597,46 @@ pub async fn run(inner: Arc<Inner>, id: DownloadId, received: Arc<std::sync::ato
             strat = r;
         }
     }
-    let mut r = run_once(inner.clone(), id, received.clone(), strat.clone()).await;
-    // The check is intermittent: try again a few times, with a pause, before giving up.
+    let mut r = run_once(inner.clone(), id, received.clone(), strat.clone(), &limits).await;
+    // The check is intermittent, and connections drop: try again a few times, with a pause.
     for attempt in 2..=4 {
-        if !matches!(&r, Err(e) if e == SIGNIN_MSG) {
-            break;
-        }
+        let why = match &r {
+            Err(e) if e == SIGNIN_MSG => "YouTube asked for a check",
+            Err(e) if e == UNREACHABLE_MSG => "Connection lost",
+            _ => break,
+        };
         if let Some(d) = inner.state.lock().get_mut(id) {
-            d.note = Some(format!("YouTube asked for a check. Trying again ({attempt}/4)…"));
+            d.note = Some(format!("{why}. Trying again ({attempt}/4)…"));
         }
         inner.repaint();
         tokio::time::sleep(Duration::from_secs(3 + 2 * attempt as u64)).await;
-        r = run_once(inner.clone(), id, received.clone(), strat.clone()).await;
+        r = run_once(inner.clone(), id, received.clone(), strat.clone(), &limits).await;
     }
     r
 }
 
-async fn run_once(inner: Arc<Inner>, id: DownloadId, received: Arc<std::sync::atomic::AtomicU64>, strat: Strategy) -> Result<(), String> {
+async fn run_once(
+    inner: Arc<Inner>,
+    id: DownloadId,
+    received: Arc<std::sync::atomic::AtomicU64>,
+    strat: Strategy,
+    limits: &[Arc<Limiter>],
+) -> Result<(), String> {
     use std::sync::atomic::Ordering;
-    let (url, spec, dir, referrer, ua, limit_kb, retries) = {
-        let st = inner.state.lock();
-        let d = st.get(id).ok_or("removed")?;
+    let (url, spec, dir, work, referrer, ua, retries) = {
+        let mut st = inner.state.lock();
+        let retries = st.settings.max_retries;
+        let d = st.get_mut(id).ok_or("removed")?;
         let spec = d.media.clone().ok_or("not a media download")?;
-        (
-            d.url.clone(),
-            spec,
-            d.dir.clone(),
-            d.referrer.clone(),
-            d.user_agent.clone(),
-            if d.speed_limit > 0 { d.speed_limit / 1024 } else { st.settings.speed_limit_kib },
-            st.settings.max_retries,
-        )
+        // Each job downloads into a folder of its own, so it can never mistake another
+        // download's file (the same video at another quality) for its own, and removing it
+        // takes exactly its own pieces. (One begun by an older version stays where it is.)
+        if d.job_dir.is_none() && d.downloaded == 0 {
+            d.job_dir = Some(format!(".fdm-{id}-{}", d.added.timestamp() % 100_000));
+        }
+        let r = (d.url.clone(), spec, d.dir.clone(), d.work_path(), d.referrer.clone(), d.user_agent.clone(), retries);
+        st.mark_dirty();
+        r
     };
     let set_note = |n: Option<String>| {
         if let Some(d) = inner.state.lock().get_mut(id) {
@@ -611,20 +656,25 @@ async fn run_once(inner: Arc<Inner>, id: DownloadId, received: Arc<std::sync::at
         None
     };
     set_note(Some("Starting…".into()));
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let into = work.clone().unwrap_or_else(|| dir.clone());
+    std::fs::create_dir_all(&into).map_err(|e| e.to_string())?;
+    // Video goes through the app's own private proxy, which applies the speed limits.
+    let proxy = crate::proxy::start(limits.to_vec(), crate::platform::system_proxy()).await.map_err(|e| e.to_string())?;
     let result_file = inner.data_dir().join(format!("media-{id}.path"));
     let _ = std::fs::remove_file(&result_file);
 
     let mut cmd = command(&ytdlp);
     cmd.args(["--newline", "--no-colors", "--no-playlist", "--continue", "--no-mtime", "--encoding", "utf-8"])
+        .args(["--socket-timeout", "30"])
         .args(["--concurrent-fragments", "8", "--retries", &retries.to_string(), "--fragment-retries", "10"])
         .args(["--progress-template", "download:FDMPROG %(progress.downloaded_bytes)s %(progress.total_bytes)s %(progress.total_bytes_estimate)s %(progress.speed)s"])
         .args(["--print-to-file", "after_move:filepath"])
         .arg(&result_file)
         .arg("-P")
-        .arg(&dir)
+        .arg(&into)
+        .args(["--proxy", &proxy.url])
         .args(["-o", &match &spec.name {
-            Some(n) if !n.trim().is_empty() => format!("{}.%(ext)s", n.trim().replace('%', "%%")),
+            Some(n) if !sanitize_file_name(n).is_empty() => format!("{}.%(ext)s", sanitize_file_name(n).replace('%', "%%")),
             _ => "%(title).150B [%(id)s].%(ext)s".to_string(),
         }]);
     match (spec.mode, &ffmpeg) {
@@ -646,9 +696,6 @@ async fn run_once(inner: Arc<Inner>, id: DownloadId, received: Arc<std::sync::at
     if let Some(f) = &ffmpeg {
         cmd.arg("--ffmpeg-location").arg(f);
     }
-    if limit_kb > 0 {
-        cmd.args(["--limit-rate", &format!("{limit_kb}K")]);
-    }
     if let Some(r) = &referrer {
         cmd.args(["--referer", r]);
     }
@@ -661,7 +708,10 @@ async fn run_once(inner: Arc<Inner>, id: DownloadId, received: Arc<std::sync::at
     }
     cmd.arg(&url);
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = cmd.spawn().map_err(|e| format!("Couldn't start yt-dlp: {e}"))?;
+    let mut child = cmd.spawn().map_err(|e| format!("Couldn't start the video download tool: {e}"))?;
+    // Ends the helper processes too when this download is paused, removed or the app quits.
+    #[cfg(windows)]
+    let _tree = child.raw_handle().and_then(crate::platform::ProcessTree::adopt);
     let stdout = child.stdout.take().unwrap();
     let stderr = child.stderr.take().unwrap();
 
@@ -734,13 +784,21 @@ async fn run_once(inner: Arc<Inner>, id: DownloadId, received: Arc<std::sync::at
     let status = child.wait().await.map_err(|e| e.to_string())?;
     let err = err_task.await.unwrap_or_default();
     if !status.success() {
-        return Err(if err.is_empty() { format!("yt-dlp exited with {status}") } else { clean_error(&err) });
+        return Err(if err.is_empty() { format!("The video download tool stopped ({status})") } else { clean_error(&err) });
     }
     let final_path = std::fs::read_to_string(&result_file).ok().and_then(|s| s.lines().last().map(|l| l.trim().to_string()));
     let _ = std::fs::remove_file(&result_file);
+    let mut path = final_path.map(PathBuf::from);
+    if let Some(work) = &work {
+        let from = path.take().filter(|p| p.is_file()).ok_or("The downloaded file couldn't be found")?;
+        path = Some(move_out(&inner, &from, &dir).await?);
+        // Only this job's leftovers are in there.
+        let _ = std::fs::remove_dir_all(work);
+    }
     let mut st = inner.state.lock();
     if let Some(d) = st.get_mut(id) {
-        if let Some(p) = final_path.map(PathBuf::from) {
+        d.job_dir = None;
+        if let Some(p) = path {
             if let Some(n) = p.file_name() {
                 d.file_name = n.to_string_lossy().to_string();
             }
@@ -755,6 +813,29 @@ async fn run_once(inner: Arc<Inner>, id: DownloadId, received: Arc<std::sync::at
         d.note = None;
     }
     Ok(())
+}
+
+/// Moves a finished file into `dir` under a name nothing else has.
+async fn move_out(inner: &Inner, from: &Path, dir: &Path) -> Result<PathBuf, String> {
+    let name = from.file_name().ok_or("The downloaded file has no name")?.to_string_lossy().to_string();
+    let mut tries = 0;
+    loop {
+        let r = {
+            // Under the state lock, so two downloads finishing together can't pick one name.
+            let _st = inner.state.lock();
+            let to = dir.join(crate::engine::unique_name(dir, &name));
+            std::fs::rename(from, &to).map(|()| to)
+        };
+        match r {
+            Ok(to) => return Ok(to),
+            // Virus scanners often hold a fresh file open for a few seconds.
+            Err(_) if tries < 100 => {
+                tries += 1;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Err(e) => return Err(format!("Couldn't save the finished file: {e}")),
+        }
+    }
 }
 
 #[cfg(test)]

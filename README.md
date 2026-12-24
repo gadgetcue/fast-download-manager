@@ -23,7 +23,7 @@
 
 Fast Download Manager splits every file into many pieces and downloads them at the same time, so big files arrive much faster than in a browser. It also saves videos and music from YouTube, Instagram, TikTok and 1,000+ other sites, can add the speeds of several internet connections together (for example Wi-Fi plus a phone), and captures downloads straight from your browser.
 
-The whole app is one small executable of about 9 MB with no extra software to install. It lives in the system tray, uses about 1 MB of memory while it sits there, and never pops up on its own.
+The whole app is one small executable with no extra software to install. It lives in the system tray, hands memory it is not using back to Windows, and stays out of your way.
 
 ## Features
 
@@ -32,8 +32,9 @@ The whole app is one small executable of about 9 MB with no extra software to in
 - **Pause and resume**, including after you restart the app or the PC. If the file changed on the server, the app tells you instead of mixing old and new data.
 - **Automatic retries** with back-off. Stalled connections time out and reconnect.
 - **Queue and scheduler.** Set how many downloads run at once, a daily start time and an optional stop time.
-- **Speed limiter**, global and per download.
-- **Categories** (Video, Music, Documents, Compressed, Programs, Images) with optional per-category folders, plus history and search.
+- **Speed limiter**, one limit shared by all downloads (videos included) plus one per download.
+- **Categories** (Video, Music, Documents, Compressed, Programs, Images) with optional per-category folders, plus history, search and sorting by date, name or size.
+- **Keyboard and screen readers.** Arrow keys move through the list, Ctrl-click and Shift-click select several, Ctrl+A selects all and Delete removes.
 - **Link check.** The New Download sheet shows the real file name, size and whether the server supports resuming. Add many links at once, one per line.
 - **Progress you can read.** Live speed graph, time remaining on the big card, in every row and in the details panel, "Finished in 2m 14s" for completed items, and a segment map for every connection.
 
@@ -53,16 +54,17 @@ The whole app is one small executable of about 9 MB with no extra software to in
 - A compact **rename and location popup** appears for browser downloads: change the file name, choose the folder and, for videos, pick the quality or MP3 bitrate before the download starts.
 
 ### Everyday comfort
-- **Runs quietly in the tray.** Closing the window keeps downloads going. Nothing ever opens by itself when you are working in other apps.
-- **"Download complete" popup** when a file finishes while the app is in the tray: a 10-second countdown with **Open**, **Show in Folder**, **Share** and **Delete**.
+- **Runs quietly in the tray.** Closing the window keeps downloads going. Optional **Start with Windows**, and the PC stays awake while something is downloading.
+- **"Download Complete" and "Download Failed" popups** while the app is in the tray. They never take the keyboard from what you are doing. A finished one closes after 10 seconds.
 - **Clipboard watching.** Copy a link and the app can offer to download it (off by default for the confirmation, so it never interrupts you).
-- **Clear Downloads** removes finished and failed items from the list, with an optional "also delete the files" switch that is off by default.
+- **Clear Downloads** removes finished and failed items from the list, with an optional "also delete the files" switch that is off by default. Deleted files go to the Recycle Bin.
 - Sizes use the same units as Windows Explorer, so what you see matches what is on disk.
 
 ### Look and feel
 - **Light and dark mode**, following Windows or set by hand.
 - **Five dark styles** (Graphite, Midnight, OLED, Mocha, Plum) and **eight accent colors** (Blue, Purple, Pink, Red, Orange, Green, Teal, Graphite), applied instantly in Settings.
-- **Pill toolbar** in the style of the Windows Files app, with a title bar that matches it on Windows 11, and macOS-style dialogs, sliders and switches.
+- **Liquid Glass** toolbar, sidebar, menus and dialogs: what is behind shows through, blurred. Solid when Windows transparency effects are off or in high contrast.
+- A borderless toolbar with one play / pause button, and macOS-style dialogs, sliders and switches.
 - Sharp at every display scale (100% to 300%), with a text size setting for extra scaling. The Inter font is built in.
 - Settings page in the style of System Settings, plus an About section.
 
@@ -98,7 +100,7 @@ Silent install for IT use: run the installer with `--install --silent`.
 
 1. Open Windows **Settings > Apps > Installed apps**, find **Fast Download Manager**, and choose **Uninstall**.
    (Or run `"%LOCALAPPDATA%\Programs\Fast Download Manager\fast-download-manager.exe" --uninstall`.)
-2. The app asks you to confirm, then asks whether to **also remove your download list and settings**. Choose Yes for a clean removal or No to keep them for a later reinstall. The files you downloaded are never deleted.
+2. The app asks you to confirm, then asks whether to **also remove your download list and settings**. Choose Yes for a clean removal or No to keep them for a later reinstall. Uninstalling never deletes the files you downloaded.
 3. Remove the browser extension from your browser's extensions page (the uninstaller removes the browser connection, but the browser keeps the extension itself).
 
 The uninstaller removes the program folder, the shortcuts, the Apps entry and the browser connection. Silent uninstall: `--uninstall --silent`.
@@ -136,7 +138,7 @@ cargo build --release
 | `extension/` | Browser extension (Manifest V3, Chromium and Firefox) |
 | `packaging/` | Installer and store packaging scripts |
 
-The interface uses [egui](https://github.com/emilk/egui) through eframe with the OpenGL backend: pure Rust, no web view, so the app is small and starts instantly. Some ideas for network combining (finishing work stealing, the shared-connection check) were inspired by [Plexo](https://github.com/anmolkapil/plexo) (MIT); the code here is a separate implementation.
+The interface uses [egui](https://github.com/emilk/egui) through eframe (DirectX 12 on Windows, OpenGL elsewhere): pure Rust, no web view. `vendor/` holds two small patches: one line in wgpu-hal for the see-through window, and the glass pane in egui-wgpu. Some ideas for network combining (finishing work stealing, the shared-connection check) were inspired by [Plexo](https://github.com/anmolkapil/plexo) (MIT); the code here is a separate implementation.
 
 ## Credits
 

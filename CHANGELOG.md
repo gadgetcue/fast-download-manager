@@ -1,5 +1,54 @@
 # Changelog
 
+## Unreleased
+- New symbol set in the sidebar, toolbar and buttons, and a macOS-style clear button.
+- A video keeps its share of the speed limit while files download.
+- The toolbar no longer gets cut off beside the details pane; every sidebar item stays visible in a small window.
+- The failed-download window keeps Retry blue, uses plain words and is shorter. The finished window stays while you point at it.
+- Enter confirms dialogs, keyboard focus is easier to see, emoji show in file names, and very quick downloads are announced too.
+- Pop-ups, menus and dialogs have a macOS-style window shadow and hairline edge; the light pop-up glass is less grey.
+- Removing an unfinished download also removes its partly downloaded file, after asking. Everything the app deletes goes to the Recycle Bin.
+- The trash button deletes the selected downloads only. Select with click, Ctrl-click, Shift-click, the arrow keys and Ctrl+A; Delete removes. Sort by date, name or size.
+- A video downloaded again in another quality gets its own file, and each video download keeps its part files to itself.
+- One speed limit is shared by all downloads, videos included, and changes apply at once. Pausing a video stops the whole download process.
+- A small window says when a download fails while the app is in the tray. These windows never take the keyboard.
+- New settings: Start with Windows (off) and Keep the computer awake while downloading.
+- Stored sign-in cookies are dropped once a download finishes.
+- Screen readers can read the app.
+- Liquid Glass on the toolbar, menus and dialogs, larger card corners and quicker transitions.
+- The YouTube share panel's button icon is the right size again (reload the browser extension).
+- Scroll bars have their own gutter and scrolling stretches and springs back at the ends.
+- The download pop-up's shadow is drawn only outside its card.
+- Switches are now the macOS regular size (38 x 22, 18 px knob).
+- Sidebar uses solid system-blue symbols; toolbar is borderless with one play/pause button, a neutral list toggle, trash and a Clear (sparkle) button.
+- Download pop-up windows sit on live blurred glass like the sidebar.
+
+### macOS look, window and download fixes
+
+- New Finder-style toolbar: title and count on the left, Resume/Pause segmented control, queue, trash and theme buttons in the middle, a split Add button (Paste link, Add multiple links, Add from file) and a flat Search pill on the right. New shortcuts: Ctrl+Shift+V, Ctrl+O.
+- The download pop-up no longer has a thin white line across its top edge.
+- A plain background-colour layer under the window, so a frame Windows shows a moment before the app has drawn it matches the app instead of showing see-through glass.
+
+- Sidebar flush with the window with a live blur of whatever is behind it ("Translucent sidebar" switch; solid when the window is in the background); "Fast Download Manager" title; thinner Settings gear.
+- Window corners are Windows' own rounded ones, so the window's shadow is rounded too (it was square); pop-ups have their own rounded soft shadow.
+- The traffic lights (close, minimize, zoom), the window edges and the minimize / maximize handling work whatever the old "translucent sidebar" setting says (with it off they did nothing).
+- A window being moved can no longer hang off any edge of the screen, which made its picture flash squeezed for a frame.
+- Resizing from an edge follows the pointer much more closely: a step takes about 4 ms instead of about 37 ms, because the window's graphics buffers are kept a little larger than the window and are not rebuilt for every step.
+- Finder-style toolbar lined up with the window buttons, round single buttons, Windows' own smooth move and resize, fades instead of stretching.
+- Windows drawing moved to DirectX 12 (wgpu) to make the see-through sidebar possible.
+- Pop-ups are windows of their own at their final size, open while the app is in the tray, and have Copy Link and Copy Name.
+- Window buttons can be macOS lights or Windows buttons. Filled buttons turn grey when the window is inactive.
+- No zoom or stretch on maximize, restore and minimize. Dragging no longer shakes a window that hangs below the screen.
+- Downloads: safer resume, retries that reset on progress, plain-request fallback, clearer errors, system proxy.
+- Combined networks: each is health-checked, lost or stalled links are set aside and re-tested.
+
+- New look: the toolbar is the title bar (Mac-style close / minimize / zoom buttons in the sidebar), large page titles, downloads in grouped "In Progress" and "Completed" cards with file-type tiles and status chips, a details panel on the right, one compact speed and network card, and centered dialogs and Settings. The smallest window is now 880 x 540.
+- Redesign following Apple's Human Interface Guidelines: sheets spring up over a dimmed window, rows collapse in and out, the sidebar selection glides, switches stretch, segmented controls slide, and progress bars move smoothly with a soft light sweep.
+- Every control has a keyboard focus ring and responds to Space and Enter; Ctrl+, opens Settings and Ctrl+F searches.
+- Dialogs put Cancel on the left and the action on the right. Empty lists say what belongs there, and a bad link explains what to type.
+- Higher text contrast, larger small print and larger click areas.
+- "Reduce motion" (also follows the Windows animation setting) keeps fades and drops movement.
+
 ## 0.3.0
 
 A big round of polish on the download manager: a new pill toolbar, dark styles and accent colors, a finished-download popup, a rename/location popup for browser downloads, and much lower idle memory.

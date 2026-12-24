@@ -31,6 +31,10 @@ pub fn default_route_ip() -> Option<IpAddr> {
 pub fn adapters() -> Vec<NetAdapter> {
     // Tests can stand in fake adapters (e.g. two loopback addresses).
     #[cfg(test)]
+    if let Some(v) = TEST_ADAPTERS.lock().clone() {
+        return v;
+    }
+    #[cfg(test)]
     if let Ok(v) = std::env::var("FDM_TEST_ADAPTERS") {
         return v
             .split(',')
@@ -57,9 +61,13 @@ pub fn adapters() -> Vec<NetAdapter> {
     out
 }
 
+#[cfg(test)]
+pub static TEST_ADAPTERS: parking_lot::Mutex<Option<Vec<NetAdapter>>> = parking_lot::Mutex::new(None);
+
 /// An HTTP client whose connections go out through one adapter.
 pub fn client_for(adapter: &NetAdapter) -> Option<reqwest::Client> {
-    let b = base_builder();
+    // A system proxy (often on this PC itself) can't be reached from another adapter's address.
+    let b = base_builder().no_proxy();
     #[cfg(windows)]
     let b = b.local_address(adapter.ip);
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", target_os = "ios"))]

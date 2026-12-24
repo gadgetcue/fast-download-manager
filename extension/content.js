@@ -171,7 +171,7 @@
         t.className = "fdm-share-target";
         t.title = "Download with Fast Download Manager";
         t.innerHTML =
-          `<span class="fdm-circle">${ICON.replace('width="16" height="16"', 'width="28" height="28"')}</span>` +
+          `<span class="fdm-circle">${ICON.replace('width="12" height="12"', 'width="28" height="28"')}</span>` +
           `<span class="fdm-label">Download</span>`;
         t.addEventListener("click", (e) => {
           e.preventDefault();

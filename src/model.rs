@@ -159,6 +159,9 @@ pub struct Download {
     /// Bytes received through each network while bonding (this run).
     #[serde(skip)]
     pub net_share: Vec<(String, u64)>,
+    /// Last-Modified (or ETag) of the file, to check it is unchanged when resuming.
+    #[serde(default)]
+    pub validator: Option<String>,
     /// Set for video/audio pages handled by the media engine (yt-dlp).
     #[serde(default)]
     pub media: Option<crate::media::MediaSpec>,
@@ -168,11 +171,21 @@ pub struct Download {
     /// Paused by the scheduler's stop time (so its start time resumes only these).
     #[serde(default)]
     pub sched_paused: bool,
+    /// Video downloads: the folder, inside `dir`, that holds this job's unfinished pieces.
+    #[serde(default)]
+    pub job_dir: Option<String>,
 }
 
 impl Download {
     pub fn final_path(&self) -> PathBuf {
         self.dir.join(&self.file_name)
+    }
+    pub fn work_path(&self) -> Option<PathBuf> {
+        self.job_dir.as_ref().filter(|n| !n.is_empty()).map(|n| self.dir.join(n))
+    }
+    /// Is there a partly downloaded file that removing this item would delete?
+    pub fn has_partial(&self) -> bool {
+        self.status != Status::Completed && (!self.segments.is_empty() || (self.media.is_some() && self.job_dir.is_some()))
     }
     pub fn part_path(&self) -> PathBuf {
         self.dir.join(format!("{}.fdmpart", self.file_name))
@@ -240,13 +253,17 @@ pub struct Settings {
     pub video_popup: bool,
     pub schedule: Schedule,
     pub vibrancy: bool,
+    /// Windows: blurred, see-through sidebar.
+    pub sidebar_blur: bool,
+    /// Windows: 0 = macOS traffic lights, 1 = Windows caption buttons.
+    pub window_buttons: u8,
     /// 0 = follow the system, 1 = light, 2 = dark.
     pub theme: u8,
     /// Look of dark mode: 0 Graphite, 1 Midnight, 2 OLED black, 3 Mocha, 4 Plum.
     pub dark_style: u8,
     /// Accent colour: index into the accent list (0 = blue).
     pub accent: u8,
-    /// Turn off the toolbar's hover / press / glide animations.
+    /// Reduce motion: fades stay, movement and scaling are switched off.
     pub reduce_motion: bool,
     /// Extra interface scale on top of the display's DPI scale.
     pub ui_scale: f32,
@@ -257,6 +274,13 @@ pub struct Settings {
     /// Adapter names used when bonding.
     pub networks: Vec<String>,
     pub user_agent: String,
+    /// Start hidden in the notification area when signing in to Windows.
+    pub start_with_windows: bool,
+    /// Don't let the computer sleep while something is downloading.
+    pub keep_awake: bool,
+    /// List order: 0 date added, 1 name, 2 size.
+    pub sort: u8,
+    pub sort_reverse: bool,
 }
 
 impl Default for Settings {
@@ -279,6 +303,8 @@ impl Default for Settings {
             video_popup: true,
             schedule: Schedule::default(),
             vibrancy: true,
+            sidebar_blur: true,
+            window_buttons: 0,
             theme: 0,
             dark_style: 0,
             accent: 0,
@@ -288,6 +314,10 @@ impl Default for Settings {
             bond_networks: false,
             networks: vec![],
             user_agent: format!("FastDownloadManager/{}", env!("CARGO_PKG_VERSION")),
+            start_with_windows: false,
+            keep_awake: true,
+            sort: 0,
+            sort_reverse: false,
         }
     }
 }
@@ -340,7 +370,8 @@ pub fn sanitize_file_name(name: &str) -> String {
         .chars()
         .map(|c| if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_control() { '_' } else { c })
         .collect();
-    let s = s.trim().trim_matches('.').to_string();
+    // Windows silently drops trailing dots and spaces, so remove any mix of them.
+    let s = s.trim_matches(|c: char| c == '.' || c.is_whitespace()).to_string();
     // Windows device names can't be used as file names on any drive.
     let stem = s.split('.').next().unwrap_or("").trim().to_ascii_uppercase();
     let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")

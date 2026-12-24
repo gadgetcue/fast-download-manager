@@ -5,7 +5,12 @@
 //! (--uninstall) and the browser's native-messaging host.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod anim;
 mod clipboard;
+#[cfg(windows)]
+mod backdrop;
+#[cfg(windows)]
+mod drag;
 mod engine;
 mod installer;
 mod integration;
@@ -15,7 +20,10 @@ mod media;
 mod model;
 mod native_host;
 mod net;
-mod tiles;
+mod platform;
+mod proxy;
+#[cfg(feature = "shots")]
+mod shots;
 mod ui;
 
 use model::AddRequest;
@@ -71,6 +79,15 @@ fn main() -> eframe::Result<()> {
 
     let engine = engine::Engine::new();
     ipc::start_server(engine.clone());
+    let e3 = engine.clone();
+    platform::keep_awake_while(move || {
+        let st = e3.inner.state.lock();
+        st.settings.keep_awake && st.downloads.iter().any(|d| d.status.is_active())
+    });
+    // Keep the sign-in entry pointing at this copy of the app.
+    if engine.inner.state.lock().settings.start_with_windows {
+        let _ = platform::set_autostart(true);
+    }
     clipboard::start(engine.clone());
     if let Some(u) = url {
         engine.submit_request(AddRequest { url: u, source: "manual", ..Default::default() });
@@ -81,11 +98,18 @@ fn main() -> eframe::Result<()> {
         .with_title("Fast Download Manager")
         .with_app_id("fast-download-manager")
         .with_inner_size([1080.0, 720.0])
-        .with_min_inner_size([760.0, 500.0])
+        .with_min_inner_size([880.0, 540.0])
         .with_icon(logo::icon_data(64, false))
         .with_visible(!(background && cfg!(windows)))
-        .with_transparent(translucent);
-    let options = eframe::NativeOptions { viewport, ..Default::default() };
+        .with_transparent(cfg!(windows) || translucent)
+        // The app draws its own title bar (merged with the toolbar) on Windows.
+        .with_decorations(!cfg!(windows));
+    #[allow(unused_mut)]
+    let mut options = eframe::NativeOptions { viewport, ..Default::default() };
+    #[cfg(windows)]
+    {
+        options.wgpu_options.wgpu_setup = see_through_gpu();
+    }
     let e2 = engine.clone();
     let res = eframe::run_native(
         "Fast Download Manager",
@@ -98,4 +122,22 @@ fn main() -> eframe::Result<()> {
         let _ = std::fs::remove_file(ipc::port_file(&data_dir));
     }
     res
+}
+
+/// DirectX 12 presenting through DirectComposition, so the window can be see-through; on the power-saving chip, which
+/// drives the laptop screen.
+#[cfg(windows)]
+fn see_through_gpu() -> eframe::egui_wgpu::WgpuSetup {
+    use eframe::egui_wgpu::WgpuSetupCreateNew;
+    let mut setup = WgpuSetupCreateNew::without_display_handle();
+    setup.instance_descriptor.backends = wgpu::Backends::DX12;
+    setup.instance_descriptor.backend_options.dx12.presentation_system = wgpu::Dx12SwapchainKind::DxgiFromVisual;
+    setup.power_preference = wgpu::PowerPreference::LowPower;
+    let usual = setup.device_descriptor.clone();
+    setup.device_descriptor = std::sync::Arc::new(move |adapter| {
+        let mut d = usual(adapter);
+        d.memory_hints = wgpu::MemoryHints::MemoryUsage;
+        d
+    });
+    setup.into()
 }

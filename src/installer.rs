@@ -306,6 +306,7 @@ mod platform {
             let _ = std::fs::remove_file(d.join(format!("{APP_NAME}.lnk")));
         }
         let _ = RegKey::predef(HKEY_CURRENT_USER).delete_subkey_all(UNINSTALL_KEY);
+        let _ = crate::platform::set_autostart(false);
     }
 
     pub fn delete_self_later(_exe: &Path, dir: &Path) {

@@ -20,6 +20,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
+use tokio::sync::Notify;
 use tokio::task::{JoinHandle, JoinSet};
 
 /// Don't split a segment unless each half would be at least this large.
@@ -31,6 +32,17 @@ const ENDGAME_SPLIT: u64 = 384 * 1024;
 const WRITE_BUF: usize = 256 * 1024;
 /// A connection that delivers nothing for this long is considered dead.
 const READ_TIMEOUT: Duration = if cfg!(test) { Duration::from_secs(2) } else { Duration::from_secs(30) };
+// Combining networks:
+/// A network that delivers nothing for this long is suspect (others can take over).
+const STALL: Duration = if cfg!(test) { Duration::from_secs(1) } else { Duration::from_secs(10) };
+/// How often a running job looks for network changes.
+const MONITOR: Duration = if cfg!(test) { Duration::from_millis(200) } else { Duration::from_secs(2) };
+/// How long a network gets to answer its health check.
+const CHECK: Duration = if cfg!(test) { Duration::from_secs(1) } else { Duration::from_secs(6) };
+/// How long a failed network rests before it is checked again.
+const REPROBE: Duration = if cfg!(test) { Duration::from_millis(600) } else { Duration::from_secs(8) };
+/// A piece that needs longer than this on a slow network may be taken over by a fast one.
+const SLOW: Duration = if cfg!(test) { Duration::from_millis(600) } else { Duration::from_secs(4) };
 
 // ---------------------------------------------------------------------------
 // Speed limiter (token bucket shared by many connections)
@@ -39,14 +51,31 @@ const READ_TIMEOUT: Duration = if cfg!(test) { Duration::from_secs(2) } else { D
 pub struct Limiter {
     rate: AtomicU64,
     bucket: Mutex<(f64, Instant)>,
+    /// Held by a download while it waits for its share of the allowance that all downloads use.
+    turn: tokio::sync::Mutex<()>,
 }
+
+/// How much one download takes from the shared allowance before the next one gets its turn.
+const SHARE: usize = 16 << 10;
 
 impl Limiter {
     pub fn new(rate: u64) -> Self {
-        Self { rate: rate.into(), bucket: Mutex::new((0.0, Instant::now())) }
+        Self { rate: rate.into(), bucket: Mutex::new((0.0, Instant::now())), turn: Default::default() }
     }
     pub fn set_rate(&self, rate: u64) {
         self.rate.store(rate, Ordering::Relaxed);
+    }
+    /// Take `n` bytes from this (shared) limiter for the download whose own limiter is `job`.
+    /// Each download waits with one small piece at a time, so a video on one connection gets the
+    /// same share as a file on sixteen.
+    pub async fn acquire_for(&self, job: &Limiter, n: usize) {
+        let mut left = n;
+        while left > 0 && self.rate.load(Ordering::Relaxed) != 0 {
+            let piece = left.min(SHARE);
+            let _turn = job.turn.lock().await;
+            self.acquire(piece).await;
+            left -= piece;
+        }
     }
     pub async fn acquire(&self, n: usize) {
         let rate = self.rate.load(Ordering::Relaxed);
@@ -175,6 +204,8 @@ pub struct Inner {
     pub ipc_token: String,
     /// Clients bound to network adapters (network bonding), keyed by adapter name and IP.
     bonded: Mutex<Vec<(crate::net::NetAdapter, reqwest::Client)>>,
+    /// Whether each combined network passed its last check.
+    net_health: Mutex<HashMap<String, bool>>,
     /// Bytes received per network adapter, for the per-network speed display.
     net_rx: Mutex<HashMap<String, Arc<AtomicU64>>>,
 }
@@ -192,31 +223,16 @@ impl Inner {
         }
     }
 
-    /// The clients a job should spread its connections over: one per selected
-    /// network adapter when bonding is on, otherwise just the default client.
-    fn job_clients(&self) -> Vec<(String, reqwest::Client)> {
-        let (on, wanted) = {
-            let st = self.state.lock();
-            (st.settings.bond_networks, st.settings.networks.clone())
-        };
-        if on && !wanted.is_empty() {
-            let adapters: Vec<_> = crate::net::adapters().into_iter().filter(|a| wanted.contains(&a.name)).collect();
-            let mut cache = self.bonded.lock();
-            cache.retain(|(a, _)| adapters.contains(a));
-            let mut out = vec![];
-            for a in adapters {
-                if let Some((_, c)) = cache.iter().find(|(x, _)| *x == a) {
-                    out.push((a.name.clone(), c.clone()));
-                } else if let Some(c) = crate::net::client_for(&a) {
-                    cache.push((a.clone(), c.clone()));
-                    out.push((a.name.clone(), c));
-                }
-            }
-            if !out.is_empty() {
-                return out;
-            }
+    /// The client bound to one adapter, rebuilt when its address changes.
+    fn client_for(&self, a: &crate::net::NetAdapter) -> Option<reqwest::Client> {
+        let mut cache = self.bonded.lock();
+        if let Some((_, c)) = cache.iter().find(|(x, _)| x == a) {
+            return Some(c.clone());
         }
-        vec![(String::new(), self.client.clone())]
+        let c = crate::net::client_for(a)?;
+        cache.retain(|(x, _)| x.name != a.name);
+        cache.push((a.clone(), c.clone()));
+        Some(c)
     }
 
     fn net_counter(&self, name: &str) -> Arc<AtomicU64> {
@@ -296,6 +312,10 @@ impl Engine {
                 d.status = Status::Queued;
             }
             d.last_sample = d.downloaded;
+            // A finished download has no more use for the browser's sign-in cookies.
+            if d.status == Status::Completed {
+                d.cookies = None;
+            }
         }
         if p.next_id == 0 {
             p.next_id = p.downloads.iter().map(|d| d.id).max().unwrap_or(0) + 1;
@@ -340,11 +360,14 @@ impl Engine {
             save_lock: Mutex::new(0),
             ipc_token: random_token(),
             bonded: Mutex::new(vec![]),
+            net_health: Mutex::new(HashMap::new()),
             net_rx: Mutex::new(HashMap::new()),
         });
         let engine = Engine { inner, rt: Arc::new(rt) };
         let e2 = engine.clone();
         engine.rt.spawn(async move { e2.tick_loop().await });
+        // (to drop cookies kept by older versions from the file as well)
+        engine.inner.state.lock().mark_dirty();
         engine
     }
 
@@ -365,6 +388,15 @@ impl Engine {
     }
 
     // ----------------------------------------------------------------- API
+
+    /// The networks being combined and whether each one is currently usable
+    /// (as of the last running download). Sorted by name.
+    #[allow(dead_code)]
+    pub fn network_health(&self) -> Vec<(String, bool)> {
+        let mut v: Vec<_> = self.inner.net_health.lock().iter().map(|(n, ok)| (n.clone(), *ok)).collect();
+        v.sort();
+        v
+    }
 
     pub fn add(&self, nd: NewDownload) -> DownloadId {
         let id;
@@ -405,9 +437,11 @@ impl Engine {
                 active_ms: 0,
                 active_connections: 0,
                 sched_paused: false,
+                job_dir: None,
                 media: nd.media,
                 note: None,
                 net_share: vec![],
+                validator: None,
             });
             st.mark_dirty();
         }
@@ -499,9 +533,10 @@ impl Engine {
         st.mark_dirty();
     }
 
-    /// Remove a download from the list. With `delete_file`, the finished file
-    /// is deleted too, but only for completed downloads (an unfinished one may
-    /// still carry a name that collides with an unrelated existing file).
+    /// Remove a download from the list, with any partly downloaded pieces. With
+    /// `delete_file`, the finished file goes too, but only for completed downloads (an
+    /// unfinished one may still carry a name that collides with an unrelated existing
+    /// file). What the person deletes goes to the Recycle Bin.
     pub fn remove(&self, id: DownloadId, delete_file: bool) {
         let token = self.stop_job(id);
         let removed = {
@@ -512,16 +547,28 @@ impl Engine {
         };
         self.inner.retired.lock().remove(&id);
         let Some(d) = removed else { return };
-        let mut files = vec![d.part_path()];
+        // A download that never started has no part file; one with its name is another's.
+        let mut files = vec![];
+        if !d.segments.is_empty() {
+            files.push(d.part_path());
+        }
         if delete_file && d.status == Status::Completed {
             files.push(d.final_path());
         }
+        if d.status != Status::Completed {
+            files.extend(d.work_path().filter(|_| d.media.is_some()));
+        }
+        let inner = self.inner.clone();
         self.rt.spawn(async move {
             if let Some(t) = token {
                 t.wait_stopped().await;
             }
             for f in files {
-                remove_file_retrying(&f).await;
+                if let Err(e) = recycle_retrying(&f).await {
+                    let name = f.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                    inner.state.lock().notice = Some(format!("Couldn't delete “{name}”: {e}"));
+                    inner.repaint();
+                }
             }
         });
     }
@@ -531,6 +578,9 @@ impl Engine {
         let part = {
             let mut st = self.inner.state.lock();
             let Some(d) = st.get_mut(id) else { return };
+            let part = (!d.segments.is_empty()).then(|| d.part_path());
+            let work = d.work_path().filter(|_| d.media.is_some());
+            d.job_dir = None;
             d.segments.clear();
             d.downloaded = 0;
             d.last_sample = 0;
@@ -541,8 +591,9 @@ impl Engine {
             d.speed = 0.0;
             d.active_connections = 0;
             st.mark_dirty();
-            st.get(id).map(|d| d.part_path())
+            (part, work)
         };
+        let (part, work) = part;
         let engine = self.clone();
         self.rt.spawn(async move {
             if let Some(t) = token {
@@ -550,6 +601,9 @@ impl Engine {
             }
             if let Some(p) = part {
                 remove_file_retrying(&p).await;
+            }
+            if let Some(w) = work {
+                let _ = std::fs::remove_dir_all(w);
             }
             engine.start(id);
         });
@@ -691,8 +745,8 @@ impl Engine {
         let inner = self.inner.clone();
         self.rt.spawn(async move {
             let msg = match crate::media::update_ytdlp(&inner).await {
-                Ok(m) => format!("Video engine: {m}"),
-                Err(e) => format!("Couldn't update the video engine: {e}"),
+                Ok(m) => format!("Video download tools: {m}"),
+                Err(e) => format!("Couldn't update the video download tools: {e}"),
             };
             inner.state.lock().notice = Some(msg);
             inner.repaint();
@@ -729,7 +783,6 @@ impl Engine {
         let mut last_clock = chrono::Local::now();
         let mut last_received: HashMap<DownloadId, u64> = HashMap::new();
         let mut last_net: HashMap<String, u64> = HashMap::new();
-        let mut last_bonding: Option<(bool, Vec<String>)> = None;
         loop {
             iv.tick().await;
             let dt = last.elapsed().as_secs_f64().max(0.001);
@@ -833,23 +886,6 @@ impl Engine {
                 }
             }
             last_clock = now_clock;
-            // Networks switched on or off while downloading: reconnect running downloads
-            // so they use the new set right away (progress is kept).
-            let bonding = {
-                let st = self.inner.state.lock();
-                (st.settings.bond_networks, st.settings.networks.clone())
-            };
-            if last_bonding.as_ref().is_some_and(|b| *b != bonding) {
-                let ids: Vec<_> = {
-                    let st = self.inner.state.lock();
-                    st.downloads.iter().filter(|d| d.status.is_active() && d.media.is_none()).map(|d| d.id).collect()
-                };
-                for id in ids {
-                    self.pause(id);
-                    self.start(id);
-                }
-            }
-            last_bonding = Some(bonding);
             if to_pause_all {
                 let ids: Vec<_> = {
                     let st = self.inner.state.lock();
@@ -917,6 +953,22 @@ async fn remove_file_retrying(p: &Path) {
     }
 }
 
+/// To the Recycle Bin, giving a just-stopped download a moment to let go of the file.
+async fn recycle_retrying(p: &Path) -> std::io::Result<()> {
+    let mut tries = 0;
+    loop {
+        let path = p.to_path_buf();
+        let r = tokio::task::spawn_blocking(move || crate::platform::recycle(&path)).await.map_err(std::io::Error::other)?;
+        match r {
+            Err(_) if tries < 4 && p.exists() => {
+                tries += 1;
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            r => return r,
+        }
+    }
+}
+
 pub fn target_dir(settings: &Settings, cat: Category) -> PathBuf {
     if settings.category_folders {
         settings.download_dir.join(cat.name())
@@ -929,30 +981,59 @@ pub fn target_dir(settings: &Settings, cat: Category) -> PathBuf {
 // Job execution
 // ---------------------------------------------------------------------------
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct JobError {
     msg: String,
     retryable: bool,
     /// Only this connection is affected (e.g. the server refused an extra connection).
     per_connection: bool,
     cancelled: bool,
+    /// HTTP status of a refused request (0 otherwise).
+    status: u16,
+    /// How long the server asked us to wait (Retry-After).
+    wait: Option<Duration>,
+    /// The server won't serve byte ranges: start over with one plain connection.
+    no_range: bool,
+    /// The segment was taken away from this connection (network change, faster link).
+    moved: bool,
+    /// The network this connection used is probably at fault.
+    link_fault: bool,
 }
 
 impl JobError {
     fn fatal(msg: impl Into<String>) -> Self {
-        Self { msg: msg.into(), retryable: false, per_connection: false, cancelled: false }
+        Self { msg: msg.into(), ..Default::default() }
     }
     fn retry(msg: impl Into<String>) -> Self {
-        Self { msg: msg.into(), retryable: true, per_connection: true, cancelled: false }
+        Self { msg: msg.into(), retryable: true, per_connection: true, ..Default::default() }
     }
     fn cancelled() -> Self {
-        Self { msg: "cancelled".into(), retryable: false, per_connection: false, cancelled: true }
+        Self { msg: "cancelled".into(), cancelled: true, ..Default::default() }
+    }
+    fn moved() -> Self {
+        Self { moved: true, ..Self::retry("Connection moved") }
+    }
+    fn no_range() -> Self {
+        Self { no_range: true, ..Self::retry("The server stopped accepting partial downloads") }
+    }
+    fn changed(resp_is_page: bool) -> Self {
+        let msg = if resp_is_page {
+            "The link has expired (the server sent a web page instead). Get a new link and add it again."
+        } else {
+            "The file changed on the server. Use Restart to download it again."
+        };
+        Self { msg: msg.into(), per_connection: true, ..Default::default() }
     }
 }
 
 impl From<reqwest::Error> for JobError {
     fn from(e: reqwest::Error) -> Self {
-        let retryable = !e.is_builder() && !e.is_redirect();
+        if e.is_builder() {
+            return Self::fatal("This link can't be downloaded (unsupported or invalid address)");
+        }
+        if e.is_redirect() {
+            return Self::fatal("Too many redirects");
+        }
         // Innermost cause, e.g. "connection reset" or a DNS error.
         let mut root = String::new();
         let mut src = std::error::Error::source(&e);
@@ -960,24 +1041,57 @@ impl From<reqwest::Error> for JobError {
             root = s.to_string();
             src = s.source();
         }
+        if e.is_connect() && root.to_ascii_lowercase().contains("certificate") {
+            return Self::fatal(format!("The site's security certificate isn't trusted ({root})"));
+        }
         let msg = if e.is_timeout() {
             "The server stopped responding (timed out)".to_string()
         } else if e.is_connect() {
             format!("Couldn't connect to the server ({root})")
-        } else if e.is_redirect() {
-            "Too many redirects".to_string()
         } else if root.is_empty() {
             e.to_string()
         } else {
             format!("Network error: {root}")
         };
-        Self { msg, retryable, per_connection: retryable, cancelled: false }
+        Self::retry(msg)
     }
 }
 
 impl From<std::io::Error> for JobError {
     fn from(e: std::io::Error) -> Self {
-        Self::fatal(format!("Disk error: {e}"))
+        Self::fatal(match e.kind() {
+            std::io::ErrorKind::StorageFull => "Not enough space on the disk".to_string(),
+            std::io::ErrorKind::PermissionDenied => format!("Windows blocked writing to the download folder ({e})"),
+            _ => format!("Disk error: {e}"),
+        })
+    }
+}
+
+/// One network used by a job while combining connections.
+struct Link {
+    name: String,
+    ip: std::net::IpAddr,
+    client: reqwest::Client,
+    ok: bool,
+    /// Failures in a row without any data.
+    strikes: u8,
+    checked: Instant,
+}
+
+/// The connection working on a segment.
+struct Claim {
+    idx: usize,
+    link: String,
+    client: reqwest::Client,
+    /// Tells the connection to hand the segment back.
+    stop: Notify,
+    since: Instant,
+    got: AtomicU64,
+}
+
+impl Claim {
+    fn rate(&self) -> f64 {
+        self.got.load(Ordering::Relaxed) as f64 / self.since.elapsed().as_secs_f64().max(0.001)
     }
 }
 
@@ -988,9 +1102,9 @@ struct JobCtx {
     limiter: Arc<Limiter>,
     token: JobToken,
     /// Which segments currently have a connection working on them.
-    assigned: Mutex<Vec<bool>>,
-    /// The probe response, reused by the connection that fetches byte 0.
-    first: Mutex<Option<reqwest::Response>>,
+    assigned: Mutex<Vec<Option<Arc<Claim>>>>,
+    /// The probe response (its start offset and network), reused by the first connection there.
+    first: Mutex<Option<(u64, String, reqwest::Response)>>,
     url: String,
     headers: HeaderMap,
     resumable: bool,
@@ -998,9 +1112,8 @@ struct JobCtx {
     max_retries: u32,
     /// Workers still running.
     workers: AtomicUsize,
-    /// One client per network adapter (or just the default one).
-    clients: Vec<(String, reqwest::Client)>,
-    net_counters: Vec<Arc<AtomicU64>>,
+    /// Networks being combined (empty: everything uses the default connection).
+    links: Mutex<Vec<Link>>,
 }
 
 async fn run_job(inner: Arc<Inner>, id: DownloadId, job_gen: u64, limiter: Arc<Limiter>, token: JobToken) {
@@ -1008,9 +1121,9 @@ async fn run_job(inner: Arc<Inner>, id: DownloadId, job_gen: u64, limiter: Arc<L
     let result = if token.cancelled() {
         Err(JobError::cancelled())
     } else if is_media {
-        crate::media::run(inner.clone(), id, token.received.clone()).await.map_err(JobError::fatal)
+        crate::media::run(inner.clone(), id, token.received.clone(), vec![inner.global_limiter.clone(), limiter]).await.map_err(JobError::fatal)
     } else {
-        execute(inner.clone(), id, limiter, token.clone()).await
+        download(inner.clone(), id, limiter, token.clone()).await
     };
     // Only the current job may report its outcome.
     let mut jobs = inner.jobs.lock();
@@ -1029,6 +1142,7 @@ async fn run_job(inner: Arc<Inner>, id: DownloadId, job_gen: u64, limiter: Arc<L
                 d.status = Status::Completed;
                 d.finished = Some(chrono::Local::now());
                 d.segments.clear();
+                d.cookies = None;
                 if let Some(t) = d.total {
                     d.downloaded = t;
                 }
@@ -1042,6 +1156,54 @@ async fn run_job(inner: Arc<Inner>, id: DownloadId, job_gen: u64, limiter: Arc<L
     st.mark_dirty();
     drop(st);
     drop(jobs);
+    inner.repaint();
+}
+
+/// Run the transfer, picking it up again after a lost connection (sleep, network
+/// change, server restart) and falling back to one plain connection if the
+/// server stops serving ranges.
+async fn download(inner: Arc<Inner>, id: DownloadId, limiter: Arc<Limiter>, token: JobToken) -> Result<(), JobError> {
+    let (mut ranges, mut tries, mut best) = (true, 0, 0);
+    loop {
+        let e = match execute(inner.clone(), id, limiter.clone(), token.clone(), ranges).await {
+            Ok(()) => return Ok(()),
+            Err(e) => e,
+        };
+        if token.cancelled() || e.cancelled {
+            return Err(e);
+        }
+        let (done, max) = {
+            let mut st = inner.state.lock();
+            let max = st.settings.max_retries;
+            let Some(d) = st.get_mut(id) else { return Err(e) };
+            d.active_connections = 0;
+            if e.no_range && ranges {
+                d.resumable = false;
+            }
+            (d.downloaded, max)
+        };
+        if e.no_range && ranges {
+            ranges = false;
+            continue;
+        }
+        if done > best {
+            best = done;
+            tries = 0;
+        }
+        // A download that never received anything has already been retried enough.
+        if !e.retryable || done == 0 || tries >= max {
+            return Err(e);
+        }
+        tries += 1;
+        set_note(&inner, id, Some(format!("Connection lost. Reconnecting ({tries}/{max})…")));
+        tokio::time::sleep(backoff(tries + 1).max(e.wait.unwrap_or_default())).await;
+    }
+}
+
+fn set_note(inner: &Inner, id: DownloadId, note: Option<String>) {
+    if let Some(d) = inner.state.lock().get_mut(id) {
+        d.note = note;
+    }
     inner.repaint();
 }
 
@@ -1062,6 +1224,22 @@ fn build_headers(d: &Download, default_ua: &str) -> HeaderMap {
     h
 }
 
+/// Retry-After as seconds or a date, capped at two minutes.
+fn retry_after(h: &HeaderMap) -> Option<Duration> {
+    let v = h.get(header::RETRY_AFTER)?.to_str().ok()?.trim();
+    let secs = v.parse::<u64>().ok().or_else(|| {
+        let when = chrono::DateTime::parse_from_rfc2822(v).ok()?;
+        Some(when.signed_duration_since(chrono::Local::now()).num_seconds().max(0) as u64)
+    })?;
+    Some(Duration::from_secs(secs.min(120)))
+}
+
+/// What identifies this version of the file: its date, else a strong ETag.
+fn validator(h: &HeaderMap) -> Option<String> {
+    let get = |n: header::HeaderName| h.get(n).and_then(|v| v.to_str().ok());
+    get(header::LAST_MODIFIED).or_else(|| get(header::ETAG).filter(|v| !v.starts_with("W/"))).map(str::to_string)
+}
+
 async fn request(
     client: &reqwest::Client,
     url: &str,
@@ -1079,16 +1257,46 @@ async fn request(
     };
     let s = resp.status();
     if s.is_success() {
-        Ok(resp)
-    } else if s.as_u16() == 416 {
-        Err(JobError::fatal("The server rejected the byte range (416). Try Restart."))
-    } else if s.is_server_error() || matches!(s.as_u16(), 408 | 429) {
-        Err(JobError::retry(format!("Server error {s}")))
+        return Ok(resp);
+    }
+    let code = s.as_u16();
+    let e = if code == 416 {
+        JobError::fatal("The server rejected the byte range (416). Try Restart.")
+    } else if (s.is_server_error() && code != 501) || matches!(code, 408 | 425 | 429) {
+        JobError { wait: retry_after(resp.headers()), ..JobError::retry(format!("The server is busy or failing (HTTP {s})")) }
     } else {
         // 403 etc. Extra connections are sometimes refused this way while the
-        // first one works, so only the first connection treats it as fatal.
-        Err(JobError { msg: format!("HTTP {s}"), retryable: false, per_connection: true, cancelled: false })
+        // first one works, so only the last connection treats it as fatal.
+        // plain words first; the code is kept at the end for anyone who needs it
+        let why = match code {
+            401 | 403 => "The server refused this link. It may have expired or need a sign-in, so start it from the browser again",
+            404 | 410 => "The file is no longer there. Get a new link",
+            _ => "The server refused the download",
+        };
+        JobError { per_connection: true, ..JobError::fatal(format!("{why} (HTTP {})", s.as_u16())) }
+    };
+    Err(JobError { status: code, ..e })
+}
+
+/// The first request of a fresh download: an open-ended range, or a plain request
+/// for servers that refuse (or mangle) ranges, including empty files (416).
+async fn open_fresh(client: &reqwest::Client, url: &str, headers: &HeaderMap, ranges: bool) -> Result<reqwest::Response, JobError> {
+    if ranges {
+        match request(client, url, headers, Some((0, u64::MAX))).await {
+            Ok(r) => {
+                if r.status().as_u16() != 206 || matches!(content_range(&r), Some((0, Some(_)))) {
+                    return Ok(r);
+                }
+            }
+            Err(e) if e.status == 0 || e.retryable => return Err(e),
+            Err(_) => {}
+        }
     }
+    request(client, url, headers, None).await
+}
+
+fn content_range(r: &reqwest::Response) -> Option<(u64, Option<u64>)> {
+    r.headers().get(header::CONTENT_RANGE).and_then(|v| v.to_str().ok()).and_then(parse_content_range)
 }
 
 /// "bytes 0-1023/4096" -> (start, total)
@@ -1157,7 +1365,7 @@ fn parse_content_disposition(v: &str) -> Option<String> {
 }
 
 /// Pick a name that neither exists as a finished file nor as a part file.
-fn unique_name(dir: &Path, name: &str) -> String {
+pub(crate) fn unique_name(dir: &Path, name: &str) -> String {
     let free = |n: &str| !dir.join(n).exists() && !dir.join(format!("{n}.fdmpart")).exists();
     if free(name) {
         return name.to_string();
@@ -1204,37 +1412,126 @@ fn open_part(path: &Path, truncate: bool) -> std::io::Result<File> {
     o.open(path)
 }
 
-async fn execute(inner: Arc<Inner>, id: DownloadId, limiter: Arc<Limiter>, token: JobToken) -> Result<(), JobError> {
-    let (url, headers, dir, fresh, conns, max_retries) = {
+/// Keep a job's set of networks current: follow the settings and the adapters
+/// (added, removed, new address) and check that each one can really fetch this
+/// URL, so a network without internet (or one the server refuses) isn't used.
+/// The adapters chosen for combining that are up now; the others are forgotten.
+fn current_adapters(inner: &Inner, links: &Mutex<Vec<Link>>) -> Vec<crate::net::NetAdapter> {
+    let (on, wanted) = {
+        let st = inner.state.lock();
+        (st.settings.bond_networks, st.settings.networks.clone())
+    };
+    let adapters: Vec<_> = if on && !wanted.is_empty() {
+        crate::net::adapters().into_iter().filter(|a| wanted.contains(&a.name)).collect()
+    } else {
+        vec![]
+    };
+    links.lock().retain(|l| adapters.iter().any(|a| a.name == l.name && a.ip == l.ip));
+    inner.net_health.lock().retain(|n, _| adapters.iter().any(|a| a.name == *n));
+    adapters
+}
+
+async fn refresh_links(inner: &Inner, links: &Mutex<Vec<Link>>, url: &str, headers: &HeaderMap, total: Option<u64>) {
+    let adapters = current_adapters(inner, links);
+    let mut todo = vec![];
+    {
+        let links = links.lock();
+        for a in &adapters {
+            let old = links.iter().find(|l| l.name == a.name);
+            if old.is_none_or(|l| !l.ok && l.checked.elapsed() >= REPROBE) {
+                if let Some(c) = inner.client_for(a) {
+                    todo.push((a.clone(), c));
+                }
+            }
+        }
+    }
+    let checks = todo.into_iter().map(|(a, client)| async move {
+        // (usable, answered with the range asked for)
+        let (ok, ranged) = match tokio::time::timeout(CHECK, request(&client, url, headers, Some((0, 1)))).await {
+            // Where ranges are known to work, anything else (a sign-in page) is no good.
+            Ok(Ok(r)) => {
+                let range = content_range(&r);
+                (total.is_none() || matches!(range, Some((_, t)) if t == total), range.is_some())
+            }
+            // The server answered "busy": the network itself is fine.
+            Ok(Err(e)) => (matches!(e.status, 429 | 502 | 503), false),
+            Err(_) => (false, false),
+        };
+        (a, client, ok, ranged)
+    });
+    let results = futures_util::future::join_all(checks).await;
+    // If one network gets ranges, a whole page from another is a sign-in portal.
+    let any_ranged = total.is_none() && results.iter().any(|r| r.3);
+    let mut links = links.lock();
+    for (a, client, ok, ranged) in results {
+        let ok = ok && (ranged || !any_ranged);
+        links.retain(|l| l.name != a.name);
+        links.push(Link { name: a.name, ip: a.ip, client, ok, strikes: 0, checked: Instant::now() });
+    }
+    links.sort_by(|a, b| a.name.cmp(&b.name));
+    inner.net_health.lock().extend(links.iter().map(|l| (l.name.clone(), l.ok)));
+}
+
+/// The network and client for connection `slot`; the default one if none is usable.
+fn pick_link(inner: &Inner, links: &Mutex<Vec<Link>>, slot: usize) -> (String, reqwest::Client) {
+    let links = links.lock();
+    let ok: Vec<_> = links.iter().filter(|l| l.ok).collect();
+    match ok.len() {
+        0 => (String::new(), inner.client.clone()),
+        n => (ok[slot % n].name.clone(), ok[slot % n].client.clone()),
+    }
+}
+
+async fn execute(
+    inner: Arc<Inner>,
+    id: DownloadId,
+    limiter: Arc<Limiter>,
+    token: JobToken,
+    ranges: bool,
+) -> Result<(), JobError> {
+    let (url, headers, dir, fresh, conns, max_retries, known, old_validator, resume_at) = {
         let st = inner.state.lock();
         let d = st.get(id).ok_or_else(JobError::cancelled)?;
         let headers = build_headers(d, &st.settings.user_agent);
         let fresh = d.segments.is_empty() || !d.resumable || !d.part_path().exists();
-        (d.url.clone(), headers, d.dir.clone(), fresh, d.connections, st.settings.max_retries)
+        let resume_at = d.segments.iter().find(|s| !s.done() && s.end != u64::MAX).map(|s| s.pos);
+        (d.url.clone(), headers, d.dir.clone(), fresh, d.connections, st.settings.max_retries, d.total, d.validator.clone(), resume_at)
     };
     std::fs::create_dir_all(&dir)?;
+
+    let links = Mutex::new(Vec::new());
+    let note = |wait: Option<Duration>| {
+        if let Some(w) = wait {
+            set_note(&inner, id, Some(format!("Server busy. Retrying in {}s…", w.as_secs().max(1))));
+        }
+    };
+    // Each attempt of a probe may go out through another network.
+    let mut slot = 0;
+    let mut next_link = || {
+        slot += 1;
+        pick_link(&inner, &links, slot - 1)
+    };
 
     let mut first = None;
     let file;
     let resumable;
     let total;
     if fresh {
+        refresh_links(&inner, &links, &url, &headers, None).await;
         // Probe with an open-ended range request. A 206 tells us the server
         // supports ranges and the total size; the body is reused by connection #1.
-        let resp = with_retries(max_retries, &token, || request(&inner.client, &url, &headers, Some((0, u64::MAX))))
-            .await
-            .map_err(|mut e| {
-                e.per_connection = false;
-                e
-            })?;
+        let (link, resp) = with_retries(max_retries, &token, note, || {
+            let (link, client) = next_link();
+            let (url, headers) = (&url, &headers);
+            async move { open_fresh(&client, url, headers, ranges).await.map(|r| (link, r)) }
+        })
+        .await
+        .map_err(|mut e| {
+            e.per_connection = false;
+            e
+        })?;
         let (t, ranged) = if resp.status().as_u16() == 206 {
-            let t = resp
-                .headers()
-                .get(header::CONTENT_RANGE)
-                .and_then(|v| v.to_str().ok())
-                .and_then(parse_content_range)
-                .and_then(|(_, t)| t);
-            (t, t.is_some())
+            (content_range(&resp).and_then(|(_, t)| t), true)
         } else {
             (resp.content_length(), false)
         };
@@ -1246,9 +1543,11 @@ async fn execute(inner: Arc<Inner>, id: DownloadId, limiter: Arc<Limiter>, token
             .map(|n| sanitize_file_name(&n))
             .filter(|n| !n.is_empty());
         let final_url_name = file_name_from_url(resp.url().as_str());
+        // Only a download that has started owns the part file under its name;
+        // otherwise it belongs to another download with the same file name.
         let old_part = {
             let st = inner.state.lock();
-            st.get(id).map(|d| d.part_path())
+            st.get(id).filter(|d| !d.segments.is_empty()).map(|d| d.part_path())
         };
         if let Some(p) = old_part {
             remove_file_retrying(&p).await;
@@ -1259,6 +1558,7 @@ async fn execute(inner: Arc<Inner>, id: DownloadId, limiter: Arc<Limiter>, token
                 return Err(JobError::cancelled());
             }
             let d = st.get_mut(id).ok_or_else(JobError::cancelled)?;
+            d.segments.clear();
             if !d.name_locked {
                 let better = cd_name.or_else(|| {
                     // Prefer the post-redirect URL name if the original had no extension.
@@ -1272,40 +1572,77 @@ async fn execute(inner: Arc<Inner>, id: DownloadId, limiter: Arc<Limiter>, token
             d.file_name = unique_name(&d.dir, &d.file_name);
             d.total = t;
             d.resumable = ranged;
+            d.validator = validator(resp.headers());
             d.downloaded = 0;
             d.last_sample = 0;
-            d.segments = match t {
-                Some(t) if ranged => plan_segments(t, conns),
-                Some(t) => vec![Segment { start: 0, end: t, pos: 0 }],
-                None => vec![Segment { start: 0, end: u64::MAX, pos: 0 }],
-            };
             resumable = ranged;
             total = t;
             // Created while holding the lock, so a concurrent job can't pick the same name.
             let f = open_part(&d.part_path(), true)?;
             if let (Some(t), true) = (t, ranged) {
-                f.set_len(t)?;
+                if let Err(e) = f.set_len(t) {
+                    drop(f);
+                    let _ = std::fs::remove_file(d.part_path());
+                    return Err(e.into());
+                }
             }
             file = f;
+            d.segments = match t {
+                Some(t) if ranged => plan_segments(t, conns),
+                Some(t) => vec![Segment { start: 0, end: t, pos: 0 }],
+                None => vec![Segment { start: 0, end: u64::MAX, pos: 0 }],
+            };
             st.mark_dirty();
         }
-        first = Some(resp);
+        first = Some((0, link, resp));
     } else {
-        let (path, r, t) = {
-            let st = inner.state.lock();
-            let d = st.get(id).ok_or_else(JobError::cancelled)?;
-            (d.part_path(), d.resumable, d.total)
-        };
-        resumable = r;
-        total = t;
+        resumable = true;
+        total = known;
+        // Ask for the first missing byte and make sure it is still the same file.
+        // (Everything may already be here if only the final rename failed.)
+        if let Some(pos) = resume_at {
+            refresh_links(&inner, &links, &url, &headers, known).await;
+            let mut h = headers.clone();
+            if let Some(v) = old_validator.as_deref().and_then(|v| HeaderValue::from_str(v).ok()) {
+                h.insert(header::IF_RANGE, v);
+            }
+            let (link, resp) = with_retries(max_retries, &token, note, || {
+                let (link, client) = next_link();
+                let (url, h) = (&url, &h);
+                async move { request(&client, url, h, Some((pos, u64::MAX))).await.map(|r| (link, r)) }
+            })
+            .await?;
+            let is_page = resp
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.starts_with("text/html"));
+            let now = validator(resp.headers());
+            let same = old_validator.is_none() || now.is_none() || old_validator == now;
+            if resp.status().as_u16() == 206 {
+                match content_range(&resp) {
+                    Some((start, t)) if same && (t.is_none() || t == known) => {
+                        if start != pos {
+                            return Err(JobError::no_range());
+                        }
+                    }
+                    _ => return Err(JobError::changed(is_page)),
+                }
+            } else if same && resp.content_length() == known {
+                return Err(JobError::no_range());
+            } else {
+                return Err(JobError::changed(is_page));
+            }
+            first = Some((pos, link, resp));
+        }
+        let path = inner.state.lock().get(id).ok_or_else(JobError::cancelled)?.part_path();
         // The previous job's handle may take a moment to close on Windows.
         let mut tries = 0;
         file = loop {
             match open_part(&path, false) {
                 Ok(f) => break f,
-                Err(e) if tries < 20 => {
+                Err(_) if tries < 20 => {
                     tries += 1;
-                    let _ = e;
                     tokio::time::sleep(Duration::from_millis(50)).await;
                 }
                 Err(e) => return Err(e.into()),
@@ -1320,18 +1657,18 @@ async fn execute(inner: Arc<Inner>, id: DownloadId, limiter: Arc<Limiter>, token
         }
         let d = st.get_mut(id).ok_or_else(JobError::cancelled)?;
         d.status = Status::Downloading;
+        d.note = None;
         d.segments.len()
     };
 
-    let clients = inner.job_clients();
-    let workers = if resumable { (conns.max(1) as usize).max(clients.len()) } else { 1 };
+    let workers = if resumable { (conns.max(1) as usize).max(links.lock().len()) } else { 1 };
     let ctx = Arc::new(JobCtx {
         inner: inner.clone(),
         id,
         file,
         limiter,
         token: token.clone(),
-        assigned: Mutex::new(vec![false; seg_count]),
+        assigned: Mutex::new(vec![None; seg_count]),
         first: Mutex::new(first),
         url,
         headers,
@@ -1339,8 +1676,7 @@ async fn execute(inner: Arc<Inner>, id: DownloadId, limiter: Arc<Limiter>, token
         total,
         max_retries,
         workers: AtomicUsize::new(workers),
-        net_counters: clients.iter().map(|(n, _)| inner.net_counter(n)).collect(),
-        clients,
+        links,
     });
 
     let mut set = JoinSet::new();
@@ -1352,45 +1688,57 @@ async fn execute(inner: Arc<Inner>, id: DownloadId, limiter: Arc<Limiter>, token
             worker(c, slot).await
         });
     }
-    while let Some(r) = set.join_next().await {
-        match r {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => {
-                set.abort_all();
-                return Err(e);
+    let joined = async {
+        while let Some(r) = set.join_next().await {
+            match r {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => return Err(e),
+                Err(e) if e.is_cancelled() => return Err(JobError::cancelled()),
+                Err(e) => return Err(JobError::fatal(format!("worker crashed: {e}"))),
             }
-            Err(e) if e.is_cancelled() => return Err(JobError::cancelled()),
-            Err(e) => return Err(JobError::fatal(format!("worker crashed: {e}"))),
         }
-    }
+        Ok(())
+    };
+    let result = tokio::select! {
+        r = joined => r,
+        _ = ctx.watch_networks() => Err(JobError::cancelled()),
+    };
+    // Wait for every connection to end before anyone else touches the file.
+    set.shutdown().await;
+    result?;
     if token.cancelled() {
         return Err(JobError::cancelled());
     }
 
     // Verify and finalise.
-    let (part, final_name, dir) = {
+    let (part, final_name, dir, downloaded) = {
         let st = inner.state.lock();
         let d = st.get(id).ok_or_else(JobError::cancelled)?;
-        if d.segments.iter().any(|s| !s.done() && s.end != u64::MAX) {
-            return Err(JobError::fatal("Download ended with missing data"));
+        if d.segments.iter().any(|s| !s.done()) {
+            return Err(JobError::retry("Download ended with missing data"));
         }
-        (d.part_path(), d.file_name.clone(), d.dir.clone())
+        (d.part_path(), d.file_name.clone(), d.dir.clone(), d.downloaded)
     };
-    ctx.file.sync_all().ok();
+    if !ctx.resumable {
+        // A longer earlier attempt may have left extra bytes at the end.
+        ctx.file.set_len(downloaded)?;
+    }
+    ctx.file.sync_all()?;
     drop(ctx);
     let mut name = final_name;
     if dir.join(&name).exists() {
         name = unique_name(&dir, &name);
     }
+    // Virus scanners often hold a fresh file open for a few seconds.
     let mut tries = 0;
     loop {
         match std::fs::rename(&part, dir.join(&name)) {
             Ok(()) => break,
-            Err(_) if tries < 20 => {
+            Err(_) if tries < 100 => {
                 tries += 1;
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
-            Err(e) => return Err(e.into()),
+            Err(e) => return Err(JobError::fatal(format!("Couldn't save the finished file (is it open in another program?): {e}"))),
         }
     }
     let mut st = inner.state.lock();
@@ -1418,7 +1766,7 @@ fn plan_segments(total: u64, conns: u8) -> Vec<Segment> {
         .collect()
 }
 
-async fn with_retries<F, Fut, T>(max: u32, token: &JobToken, mut f: F) -> Result<T, JobError>
+async fn with_retries<F, Fut, T>(max: u32, token: &JobToken, note: impl Fn(Option<Duration>), mut f: F) -> Result<T, JobError>
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = Result<T, JobError>>,
@@ -1432,7 +1780,8 @@ where
             Ok(v) => return Ok(v),
             Err(e) if e.retryable && attempt < max => {
                 attempt += 1;
-                tokio::time::sleep(backoff(attempt)).await;
+                note(e.wait);
+                tokio::time::sleep(backoff(attempt).max(e.wait.unwrap_or_default())).await;
             }
             Err(e) => return Err(e),
         }
@@ -1440,7 +1789,8 @@ where
 }
 
 fn backoff(attempt: u32) -> Duration {
-    Duration::from_millis((500u64 << attempt.min(6)).min(30_000))
+    let unit: u64 = if cfg!(test) { 50 } else { 500 };
+    Duration::from_millis((unit << attempt.min(6)).min(30_000))
 }
 
 impl JobCtx {
@@ -1455,49 +1805,120 @@ impl JobCtx {
     }
 
     /// Claim a segment to work on: an unassigned unfinished one, or split the
-    /// largest in-progress segment in half (dynamic segmentation).
-    fn claim(&self) -> Option<usize> {
+    /// largest in-progress segment in half (dynamic segmentation). While combining
+    /// networks, a much faster connection may also take over a crawling one's tail.
+    /// `rate` is what this connection managed last (bytes per second).
+    fn claim(&self, slot: usize, rate: f64) -> Option<Arc<Claim>> {
+        let (link, client) = pick_link(&self.inner, &self.links, slot);
         self.with_download(|d| {
             let mut assigned = self.assigned.lock();
             if assigned.len() < d.segments.len() {
-                assigned.resize(d.segments.len(), false);
+                assigned.resize(d.segments.len(), None);
             }
-            if let Some(i) = (0..d.segments.len()).find(|&i| !assigned[i] && !d.segments[i].done()) {
-                assigned[i] = true;
-                return Ok(Some(i));
+            let new = |idx| Arc::new(Claim { idx, link: link.clone(), client: client.clone(), stop: Notify::new(), since: Instant::now(), got: 0.into() });
+            if let Some(i) = (0..d.segments.len()).find(|&i| assigned[i].is_none() && !d.segments[i].done()) {
+                let c = new(i);
+                assigned[i] = Some(c.clone());
+                return Ok(Some(c));
             }
             if !self.resumable {
                 return Ok(None);
             }
-            let Some((i, rem)) = d
+            let biggest = d
                 .segments
                 .iter()
                 .enumerate()
-                .filter(|(i, s)| assigned[*i] && s.end != u64::MAX)
+                .filter(|(i, s)| assigned[*i].is_some() && s.end != u64::MAX)
                 .map(|(i, s)| (i, s.remaining()))
-                .max_by_key(|x| x.1)
-            else {
-                return Ok(None);
-            };
-            if rem < ENDGAME_SPLIT * 2 {
+                .max_by_key(|x| x.1);
+            if let Some((i, rem)) = biggest.filter(|x| x.1 >= ENDGAME_SPLIT * 2) {
+                let seg = &mut d.segments[i];
+                let mid = seg.pos + rem / 2;
+                let part = Segment { start: mid, end: seg.end, pos: mid };
+                seg.end = mid;
+                d.segments.push(part);
+                let c = new(d.segments.len() - 1);
+                assigned.push(Some(c.clone()));
+                return Ok(Some(c));
+            }
+            if link.is_empty() {
                 return Ok(None);
             }
-            let seg = &mut d.segments[i];
-            let mid = seg.pos + rem / 2;
-            let new = Segment { start: mid, end: seg.end, pos: mid };
-            seg.end = mid;
-            d.segments.push(new);
-            assigned.push(true);
-            Ok(Some(d.segments.len() - 1))
+            let slow = assigned.iter().flatten().find(|c| {
+                let r = c.rate();
+                let left = d.segments[c.idx].remaining();
+                c.link != link && c.since.elapsed() >= SLOW && left > 0 && left as f64 > r * SLOW.as_secs_f64() && rate > 2.0 * r
+            });
+            let Some(old) = slow.cloned() else { return Ok(None) };
+            old.stop.notify_one();
+            let c = new(old.idx);
+            assigned[old.idx] = Some(c.clone());
+            Ok(Some(c))
         })
         .ok()
         .flatten()
     }
 
-    fn release(&self, idx: usize) {
-        if let Some(a) = self.assigned.lock().get_mut(idx) {
-            *a = false;
+    fn owns(&self, c: &Arc<Claim>) -> bool {
+        self.assigned.lock().get(c.idx).and_then(|a| a.as_ref()).is_some_and(|a| Arc::ptr_eq(a, c))
+    }
+
+    fn release(&self, c: &Arc<Claim>) {
+        if let Some(a) = self.assigned.lock().get_mut(c.idx) {
+            if a.as_ref().is_some_and(|a| Arc::ptr_eq(a, c)) {
+                *a = None;
+            }
         }
+    }
+
+    /// A network failed a connection. Twice in a row without data and it is set
+    /// aside (until a check succeeds again) and its connections move elsewhere.
+    fn strike(&self, link: &str) {
+        {
+            let mut links = self.links.lock();
+            let Some(l) = links.iter_mut().find(|l| l.name == link) else { return };
+            l.strikes = l.strikes.saturating_add(1);
+            if l.strikes < 2 {
+                return;
+            }
+            l.ok = false;
+            l.checked = Instant::now();
+        }
+        self.inner.net_health.lock().insert(link.to_string(), false);
+        if self.resumable {
+            for c in self.assigned.lock().iter().flatten().filter(|c| c.link == link) {
+                c.stop.notify_one();
+            }
+        }
+    }
+
+    /// Follow network changes while the job runs, and move connections off networks
+    /// that are gone (or were switched off, or just switched on). Never returns.
+    async fn watch_networks(&self) {
+        let check = async {
+            loop {
+                tokio::time::sleep(MONITOR).await;
+                refresh_links(&self.inner, &self.links, &self.url, &self.headers, self.total.filter(|_| self.resumable)).await;
+            }
+        };
+        // Separate from the checks, which can take seconds on a dead network.
+        let evict = async {
+            loop {
+                tokio::time::sleep(MONITOR).await;
+                current_adapters(&self.inner, &self.links);
+                if !self.resumable {
+                    continue;
+                }
+                let usable: Vec<String> = self.links.lock().iter().filter(|l| l.ok).map(|l| l.name.clone()).collect();
+                for c in self.assigned.lock().iter().flatten() {
+                    let wanted = if usable.is_empty() { c.link.is_empty() } else { usable.contains(&c.link) };
+                    if !wanted {
+                        c.stop.notify_one();
+                    }
+                }
+            }
+        };
+        tokio::join!(check, evict);
     }
 
     fn conn_delta(&self, delta: i8) {
@@ -1513,21 +1934,27 @@ impl JobCtx {
 
     /// Write buffered bytes at the segment's position. Returns true when the
     /// segment is complete.
-    fn flush(&self, idx: usize, buf: &mut Vec<u8>) -> Result<bool, JobError> {
+    fn flush(&self, claim: &Arc<Claim>, buf: &mut Vec<u8>) -> Result<bool, JobError> {
+        let idx = claim.idx;
         let (pos, end) = self.segment(idx)?;
+        let len = buf.len() as u64;
+        self.token.unflushed.fetch_sub(len.min(self.token.unflushed.load(Ordering::Relaxed)), Ordering::Relaxed);
+        if !self.owns(claim) {
+            buf.clear();
+            return Err(JobError::moved());
+        }
         if buf.is_empty() {
             return Ok(pos >= end);
         }
-        self.token.unflushed.fetch_sub((buf.len() as u64).min(self.token.unflushed.load(Ordering::Relaxed)), Ordering::Relaxed);
-        let allowed = (buf.len() as u64).min(end.saturating_sub(pos)) as usize;
+        let allowed = len.min(end.saturating_sub(pos)) as usize;
         write_at(&self.file, pos, &buf[..allowed])?;
         buf.clear();
         self.with_download(|d| {
-            let seg = d.segments.get_mut(idx).ok_or_else(JobError::cancelled)?;
-            if seg.pos != pos {
-                // Shouldn't happen (only this worker moves pos), but never double count.
-                return Err(JobError::cancelled());
+            // Taken over while we were writing: the new owner counts these bytes.
+            if !self.owns(claim) {
+                return Err(JobError::moved());
             }
+            let seg = d.segments.get_mut(idx).ok_or_else(JobError::cancelled)?;
             // The segment may have been split while we were writing.
             let counted = (allowed as u64).min(seg.end.saturating_sub(seg.pos));
             seg.pos += allowed as u64;
@@ -1537,8 +1964,8 @@ impl JobCtx {
         })
     }
 
-    async fn fetch_segment(&self, idx: usize, slot: usize) -> Result<(), JobError> {
-        let ci = slot % self.clients.len().max(1);
+    async fn fetch_segment(&self, claim: &Arc<Claim>) -> Result<(), JobError> {
+        let idx = claim.idx;
         let (pos, end) = self.with_download(|d| {
             let seg = d.segments.get_mut(idx).ok_or_else(JobError::cancelled)?;
             if !self.resumable && seg.pos > 0 {
@@ -1553,72 +1980,98 @@ impl JobCtx {
         if pos >= end {
             return Ok(());
         }
-        let reuse = if pos == 0 { self.first.lock().take() } else { None };
-        let resp = match reuse {
-            Some(r) => r,
+        let bonded = !claim.link.is_empty();
+        let patience = if bonded { STALL } else { READ_TIMEOUT };
+        // Errors that may be the network's fault count against it.
+        let blame = |mut e: JobError| {
+            if bonded && !e.moved && !e.cancelled && !matches!(e.status, 429 | 500..=599) {
+                self.strike(&claim.link);
+                e.link_fault = true;
+            }
+            e
+        };
+        let reuse = {
+            let mut first = self.first.lock();
+            if first.as_ref().is_some_and(|f| f.0 == pos) { first.take() } else { None }
+        };
+        let (link, resp) = match reuse {
+            Some((_, link, r)) => (link, r),
             None => {
                 let range = if self.resumable { Some((pos, end)) } else { None };
-                let r = request(&self.clients[ci].1, &self.url, &self.headers, range).await?;
+                let r = tokio::select! {
+                    _ = claim.stop.notified() => return Err(JobError::moved()),
+                    r = tokio::time::timeout(patience, request(&claim.client, &self.url, &self.headers, range)) => {
+                        r.unwrap_or_else(|_| Err(JobError::retry("The server didn't respond"))).map_err(&blame)?
+                    }
+                };
                 if self.resumable {
                     if r.status().as_u16() != 206 {
-                        return Err(JobError::fatal(
-                            "The server no longer supports resuming this file. Use Restart to download it again.",
-                        ));
+                        return Err(blame(JobError::no_range()));
                     }
-                    let cr = r.headers().get(header::CONTENT_RANGE).and_then(|v| v.to_str().ok()).and_then(parse_content_range);
-                    match cr {
+                    match content_range(&r) {
                         Some((start, t)) => {
                             if t.is_some() && t != self.total {
-                                return Err(JobError::fatal(
-                                    "The file changed on the server. Use Restart to download it again.",
-                                ));
+                                return Err(blame(JobError::changed(false)));
                             }
                             if start != pos {
-                                return Err(JobError::retry("Server returned the wrong range"));
+                                return Err(blame(JobError::no_range()));
                             }
                         }
-                        None => return Err(JobError::retry("Server sent no Content-Range")),
+                        None => return Err(blame(JobError::no_range())),
                     }
                 }
-                r
+                (claim.link.clone(), r)
             }
         };
+        let counter = self.inner.net_counter(&link);
         let _conn = ConnGuard::new(self);
         let mut stream = resp.bytes_stream();
         let mut buf: Vec<u8> = Vec::with_capacity(WRITE_BUF);
         loop {
-            let next = match tokio::time::timeout(READ_TIMEOUT, stream.next()).await {
-                Ok(n) => n,
-                Err(_) => {
-                    self.flush(idx, &mut buf)?;
-                    return Err(JobError::retry("Connection timed out"));
+            let next = tokio::select! {
+                _ = claim.stop.notified() => {
+                    self.flush(claim, &mut buf)?;
+                    return Err(JobError::moved());
                 }
+                n = tokio::time::timeout(patience, stream.next()) => n,
             };
             match next {
-                Some(Ok(bytes)) => {
-                    self.token.received.fetch_add(bytes.len() as u64, Ordering::Relaxed);
-                    self.token.unflushed.fetch_add(bytes.len() as u64, Ordering::Relaxed);
-                    self.net_counters[ci].fetch_add(bytes.len() as u64, Ordering::Relaxed);
-                    if !self.clients[ci].0.is_empty() {
-                        let mut pn = self.token.per_net.lock();
-                        match pn.iter_mut().find(|(n, _)| *n == self.clients[ci].0) {
-                            Some(e) => e.1 += bytes.len() as u64,
-                            None => pn.push((self.clients[ci].0.clone(), bytes.len() as u64)),
+                Err(_) => {
+                    self.flush(claim, &mut buf)?;
+                    return Err(blame(JobError::retry("Connection timed out")));
+                }
+                Ok(Some(Ok(bytes))) => {
+                    let n = bytes.len() as u64;
+                    if claim.got.fetch_add(n, Ordering::Relaxed) == 0 && bonded {
+                        if let Some(l) = self.links.lock().iter_mut().find(|l| l.name == claim.link) {
+                            l.strikes = 0;
                         }
                     }
-                    self.inner.global_limiter.acquire(bytes.len()).await;
+                    self.token.received.fetch_add(n, Ordering::Relaxed);
+                    self.token.unflushed.fetch_add(n, Ordering::Relaxed);
+                    counter.fetch_add(n, Ordering::Relaxed);
+                    if !link.is_empty() {
+                        let mut pn = self.token.per_net.lock();
+                        match pn.iter_mut().find(|(name, _)| *name == link) {
+                            Some(e) => e.1 += n,
+                            None => pn.push((link.clone(), n)),
+                        }
+                    }
+                    self.inner.global_limiter.acquire_for(&self.limiter, bytes.len()).await;
                     self.limiter.acquire(bytes.len()).await;
                     buf.extend_from_slice(&bytes);
-                    if buf.len() >= WRITE_BUF && self.flush(idx, &mut buf)? {
+                    // Flush when the buffer is full, or as soon as the (possibly split) segment is covered.
+                    let (at, until) = self.segment(idx)?;
+                    if (buf.len() >= WRITE_BUF || at.saturating_add(buf.len() as u64) >= until) && self.flush(claim, &mut buf)? {
                         return Ok(());
                     }
                 }
-                Some(Err(e)) => {
-                    self.flush(idx, &mut buf)?;
-                    return Err(e.into());
+                Ok(Some(Err(e))) => {
+                    self.flush(claim, &mut buf)?;
+                    return Err(blame(e.into()));
                 }
-                None => {
-                    let done = self.flush(idx, &mut buf)?;
+                Ok(None) => {
+                    let done = self.flush(claim, &mut buf)?;
                     return self.with_download(|d| {
                         let seg = d.segments.get_mut(idx).ok_or_else(JobError::cancelled)?;
                         if seg.end == u64::MAX {
@@ -1635,6 +2088,10 @@ impl JobCtx {
                 }
             }
         }
+    }
+
+    fn unfinished(&self) -> bool {
+        self.with_download(|d| Ok(d.segments.iter().any(|s| !s.done()))).unwrap_or(false)
     }
 }
 
@@ -1653,48 +2110,70 @@ impl Drop for ConnGuard<'_> {
 }
 
 async fn worker(ctx: Arc<JobCtx>, slot: usize) -> Result<(), JobError> {
-    let mut first_connection = true;
-    let res = loop {
-        let Some(idx) = ctx.claim() else { break Ok(()) };
-        let mut attempt = 0;
-        let res = loop {
-            match ctx.fetch_segment(idx, slot).await {
-                Ok(()) => break Ok(()),
-                Err(e) if e.retryable && attempt < ctx.max_retries => {
-                    attempt += 1;
-                    tokio::time::sleep(backoff(attempt)).await;
-                }
-                Err(e) => break Err(e),
+    // Failures in a row without progress.
+    let mut attempt = 0;
+    let mut rate = 0.0;
+    loop {
+        let Some(claim) = ctx.claim(slot, rate) else {
+            // Last worker out: anything left unclaimed (released by failed peers) is
+            // picked up here before giving up.
+            if ctx.workers.fetch_sub(1, Ordering::SeqCst) == 1 && !ctx.token.cancelled() && ctx.unfinished() {
+                ctx.workers.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                continue;
             }
+            return Ok(());
         };
-        ctx.release(idx);
-        if let Err(e) = res {
-            // If other connections are still running, give the segment back to
-            // them instead of failing the whole download (servers often refuse
-            // extra connections).
-            let others = ctx.workers.load(Ordering::SeqCst) > 1;
-            if e.per_connection && others && !ctx.token.cancelled() {
-                break Ok(());
+        let result = ctx.fetch_segment(&claim).await;
+        ctx.release(&claim);
+        let progressed = claim.got.load(Ordering::Relaxed) > 0;
+        if progressed {
+            rate = claim.rate();
+        }
+        let Err(e) = result else {
+            attempt = 0;
+            continue;
+        };
+        if e.cancelled {
+            return Err(e);
+        }
+        // Moved to another network, or one is left to try: go straight on.
+        if e.moved || (e.link_fault && pick_link(&ctx.inner, &ctx.links, slot).0 != claim.link) {
+            continue;
+        }
+        if progressed && ctx.resumable {
+            attempt = 0;
+        }
+        // Once data has flowed, even "refused" (403…) may be temporary for the last connection.
+        let last = ctx.workers.load(Ordering::SeqCst) <= 1;
+        let retry = e.retryable || (last && e.per_connection && ctx.with_download(|d| Ok(d.downloaded > 0)).unwrap_or(false));
+        let max = if e.no_range { ctx.max_retries.min(2) } else { ctx.max_retries };
+        if retry && attempt < max {
+            attempt += 1;
+            let mut wait = if progressed && ctx.resumable { Duration::from_millis(50) } else { backoff(attempt) };
+            wait = wait.max(e.wait.unwrap_or_default());
+            if last && e.wait.is_some() {
+                set_note(&ctx.inner, ctx.id, Some(format!("Server busy. Retrying in {}s…", wait.as_secs().max(1))));
             }
-            // The first connection hitting HTTP 4xx on the very first try is a real failure.
-            let _ = first_connection;
-            break Err(e);
+            // Don't sit out a long wait if the others finish the file meanwhile.
+            let until = Instant::now() + wait;
+            while Instant::now() < until && ctx.unfinished() {
+                tokio::time::sleep(until.saturating_duration_since(Instant::now()).min(Duration::from_millis(200))).await;
+            }
+            if last {
+                set_note(&ctx.inner, ctx.id, None);
+            }
+            continue;
         }
-        first_connection = false;
-    };
-    ctx.workers.fetch_sub(1, Ordering::SeqCst);
-    // Last worker out: anything left unclaimed (released by failed peers) is
-    // picked up here before giving up.
-    if res.is_ok() && ctx.workers.load(Ordering::SeqCst) == 0 && !ctx.token.cancelled() {
-        let leftover = ctx
-            .with_download(|d| Ok(d.segments.iter().any(|s| !s.done() && s.end != u64::MAX)))
-            .unwrap_or(false);
-        if leftover {
-            ctx.workers.fetch_add(1, Ordering::SeqCst);
-            return Box::pin(worker(ctx, slot)).await;
+        // If other connections are still running, give the segment back to
+        // them instead of failing the whole download (servers often refuse
+        // extra connections).
+        if e.per_connection && ctx.workers.try_update(Ordering::SeqCst, Ordering::SeqCst, |w| (w > 1).then(|| w - 1)).is_ok() {
+            return Ok(());
         }
+        ctx.workers.fetch_sub(1, Ordering::SeqCst);
+        return Err(e);
     }
-    res
 }
 
 #[cfg(test)]
@@ -2091,13 +2570,22 @@ async fn probe_url(inner: &Inner, url: &str, referrer: Option<String>, cookies: 
             media: None,
             note: None,
             net_share: vec![],
+            validator: None,
+            job_dir: None,
         };
         build_headers(&tmp, &st.settings.user_agent)
     };
     let mut info = ProbeInfo { url: url.to_string(), ..Default::default() };
     // A one-byte range request: tells us the size, range support and name
     // without downloading the file.
-    match tokio::time::timeout(Duration::from_secs(12), request(&inner.client, url, &headers, Some((0, 1)))).await {
+    let quick = async {
+        match request(&inner.client, url, &headers, Some((0, 1))).await {
+            // Refused or unsupported range: ask plainly.
+            Err(e) if e.status != 0 && !e.retryable => request(&inner.client, url, &headers, None).await,
+            r => r,
+        }
+    };
+    match tokio::time::timeout(Duration::from_secs(12), quick).await {
         Ok(Ok(resp)) => {
             if resp.status().as_u16() == 206 {
                 info.size = resp
@@ -2125,3 +2613,7 @@ async fn probe_url(inner: &Inner, url: &str, referrer: Option<String>, cookies: 
     }
     info
 }
+
+#[cfg(test)]
+#[path = "engine_tests.rs"]
+mod server_tests;

@@ -9,32 +9,45 @@ license = "MIT"
 name = "fast-download-manager"
 path = "src/main.rs"
 
+[features]
+# Development only: save a screenshot of the window (see src/shots.rs).
+shots = []
+
 [dependencies]
 arboard = { version = "3.7", default-features = false }
 chrono = { version = "0.4", features = ["serde", "clock"], default-features = false }
 crc32fast = "1.5.4"
 directories = "6"
-eframe = { version = "0.37", default-features = false, features = ["glow", "default_fonts", "x11", "wayland"] }
+# "accesskit": screen readers.
+eframe = { version = "0.37", default-features = false, features = ["default_fonts", "accesskit", "x11", "wayland"] }
 flate2 = "1.1.11"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 if-addrs = "0.15.0"
 parking_lot = "0.13"
 percent-encoding = "2.3"
 raw-window-handle = "0.6"
-reqwest = { version = "0.12", default-features = false, features = ["stream", "http2"] }
+# "system-proxy": use the proxy set in Windows / macOS, as browsers do.
+reqwest = { version = "0.12", default-features = false, features = ["stream", "http2", "system-proxy"] }
 rfd = { version = "0.18", features = ["common-controls-v6"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "net", "io-util", "process"] }
-tiny-skia = { version = "0.11", default-features = false, features = ["std"] }
 url = "2.5"
 window-vibrancy = "0.8"
 zip = { version = "9.5.0", default-features = false, features = ["deflate"] }
 
+[target.'cfg(not(windows))'.dependencies]
+eframe = { version = "0.37", default-features = false, features = ["glow"] }
+
 [target.'cfg(windows)'.dependencies]
+# wgpu through DirectComposition: the only way found to get a see-through window here (see src/backdrop.rs).
+eframe = { version = "0.37", default-features = false, features = ["wgpu"] }
+wgpu = { version = "30", default-features = false, features = ["dx12", "wgsl", "std"] }
+windows = { version = "0.62", features = ["UI_Composition", "UI_Composition_Desktop", "System", "Win32_Foundation", "Win32_System_WinRT", "Win32_System_WinRT_Composition"] }
+windows-numerics = "0.3"
 winreg = "0.55"
 tray-icon = "0.19"
-windows-sys = { version = "0.59", features = ["Win32_UI_Shell", "Win32_Graphics_Dwm", "Win32_Foundation", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_ProcessStatus", "Win32_System_Threading"] }
+windows-sys = { version = "0.59", features = ["Win32_UI_Shell", "Win32_UI_HiDpi", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Graphics_GdiPlus", "Win32_System_LibraryLoader", "Win32_UI_Controls", "Win32_UI_Accessibility", "Win32_System_Registry", "Win32_Foundation", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_ProcessStatus", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging", "Win32_System_JobObjects", "Win32_Security", "Win32_System_Power"] }
 
 # TLS: the OS stack on Windows (SChannel) and macOS (Security.framework);
 # rustls with the system certificate store on Linux, so the binary doesn't
@@ -44,6 +57,12 @@ reqwest = { version = "0.12", default-features = false, features = ["native-tls"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots"] }
+
+# One line changed (src/dx12/dcomp.rs): wgpu's picture goes above, leaving the slot below it free for the blur.
+[patch.crates-io]
+wgpu-hal = { path = "vendor/wgpu-hal" }
+# Adds a "pane of glass" shape that blurs what is under it (src/glass.rs, renderer.rs, winit.rs).
+egui-wgpu = { path = "vendor/egui-wgpu" }
 
 [profile.release]
 opt-level = 3
