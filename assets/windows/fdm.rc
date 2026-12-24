@@ -11,9 +11,9 @@ BEGIN
     BEGIN
       VALUE "CompanyName", "Fast Download Manager"
       VALUE "FileDescription", "Fast Download Manager"
-      VALUE "FileVersion", "0.3.0"
+      VALUE "FileVersion", "0.4.0"
       VALUE "ProductName", "Fast Download Manager"
-      VALUE "ProductVersion", "0.3.0"
+      VALUE "ProductVersion", "0.4.0"
       VALUE "OriginalFilename", "fast-download-manager.exe"
     END
   END

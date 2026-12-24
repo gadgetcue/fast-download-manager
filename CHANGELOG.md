@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.0
 - New symbol set in the sidebar, toolbar and buttons, and a macOS-style clear button.
 - A video keeps its share of the speed limit while files download.
 - The toolbar no longer gets cut off beside the details pane; every sidebar item stays visible in a small window.
