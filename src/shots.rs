@@ -103,7 +103,7 @@ fn png(img: &egui::ColorImage) -> Vec<u8> {
     for row in img.pixels.chunks(w) {
         raw.push(0);
         for c in row {
-            raw.extend_from_slice(&[c.r(), c.g(), c.b(), 255]);
+            raw.extend_from_slice(&[c.r(), c.g(), c.b(), if std::env::var_os("FDM_SHOT_ALPHA").is_some() { c.a() } else { 255 }]);
         }
     }
     let mut z = vec![];

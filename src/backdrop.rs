@@ -78,6 +78,7 @@ pub struct Backdrop {
     visual: SpriteVisual,
     clip: CompositionRoundedRectangleGeometry,
     laid: std::cell::Cell<(f32, f32, f32)>,
+    card: std::cell::Cell<[f32; 5]>,
     under: windows::UI::Composition::CompositionColorBrush,
     under_colour: std::cell::Cell<[u8; 3]>,
 }
@@ -110,7 +111,7 @@ impl Backdrop {
             kids.InsertAtBottom(&fill)?;
             kids.InsertAtTop(&visual)?;
             target.SetRoot(&root)?;
-            Ok(Self { _queue: Some(queue), _compositor: compositor, _target: target, visual, clip, laid: Default::default(), under, under_colour: std::cell::Cell::new([0, 0, 0]) })
+            Ok(Self { _queue: Some(queue), _compositor: compositor, _target: target, visual, clip, laid: Default::default(), card: Default::default(), under, under_colour: std::cell::Cell::new([0, 0, 0]) })
         }
     }
 
@@ -135,12 +136,15 @@ impl Backdrop {
             let root = compositor.CreateContainerVisual()?;
             root.Children()?.InsertAtTop(&visual)?;
             target.SetRoot(&root)?;
-            Ok(Self { _queue: queue, _compositor: compositor, _target: target, visual, clip, laid: Default::default(), under, under_colour: std::cell::Cell::new([0, 0, 0]) })
+            Ok(Self { _queue: queue, _compositor: compositor, _target: target, visual, clip, laid: Default::default(), card: Default::default(), under, under_colour: std::cell::Cell::new([0, 0, 0]) })
         }
     }
 
     /// Cover a card at (x, y) of this size (physical pixels), all four corners rounded.
     pub fn layout_card(&self, x: f32, y: f32, width: f32, height: f32, radius: f32) {
+        if self.card.replace([x, y, width, height, radius]) == [x, y, width, height, radius] {
+            return;
+        }
         let _ = self.visual.SetOffset(windows_numerics::Vector3 { X: x, Y: y, Z: 0.0 });
         let _ = self.visual.SetSize(Vector2 { X: width, Y: height });
         let _ = self.clip.SetSize(Vector2 { X: width, Y: height });

@@ -186,3 +186,61 @@ mod tests {
         let _ = child.wait();
     }
 }
+
+/// What the app's taskbar button shows under its icon.
+#[cfg(windows)]
+#[derive(Clone, Copy, PartialEq)]
+pub enum Progress {
+    None,
+    /// Working, with no known end.
+    Busy,
+    /// Thousandths done.
+    Part(u16),
+}
+
+/// The progress bar Windows draws on a taskbar button. Lives on the interface thread.
+#[cfg(windows)]
+pub struct TaskbarProgress {
+    list: windows::Win32::UI::Shell::ITaskbarList3,
+    shown: Option<Progress>,
+}
+
+#[cfg(windows)]
+impl TaskbarProgress {
+    pub fn new() -> Option<Self> {
+        use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+        use windows::Win32::UI::Shell::{ITaskbarList3, TaskbarList};
+        unsafe {
+            let list: ITaskbarList3 = CoCreateInstance(&TaskbarList, None, CLSCTX_INPROC_SERVER).ok()?;
+            list.HrInit().ok()?;
+            Some(Self { list, shown: None })
+        }
+    }
+
+    /// Only talks to Windows when what is shown changes.
+    pub fn set(&mut self, hwnd: isize, p: Progress) {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::Shell::{TBPF_INDETERMINATE, TBPF_NOPROGRESS, TBPF_NORMAL};
+        if self.shown == Some(p) {
+            return;
+        }
+        let was = self.shown.replace(p);
+        let hwnd = HWND(hwnd as _);
+        unsafe {
+            match p {
+                Progress::None => {
+                    let _ = self.list.SetProgressState(hwnd, TBPF_NOPROGRESS);
+                }
+                Progress::Busy => {
+                    let _ = self.list.SetProgressState(hwnd, TBPF_INDETERMINATE);
+                }
+                Progress::Part(n) => {
+                    if !matches!(was, Some(Progress::Part(_))) {
+                        let _ = self.list.SetProgressState(hwnd, TBPF_NORMAL);
+                    }
+                    let _ = self.list.SetProgressValue(hwnd, n.min(1000) as u64, 1000);
+                }
+            }
+        }
+    }
+}

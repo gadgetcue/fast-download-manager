@@ -1,6 +1,6 @@
 ﻿[package]
 name = "fast-download-manager"
-version = "0.4.0"
+version = "0.4.1"
 edition = "2024"
 description = "Fast Download Manager - a lightweight multi-connection download manager"
 license = "MIT"
@@ -43,7 +43,7 @@ eframe = { version = "0.37", default-features = false, features = ["glow"] }
 # wgpu through DirectComposition: the only way found to get a see-through window here (see src/backdrop.rs).
 eframe = { version = "0.37", default-features = false, features = ["wgpu"] }
 wgpu = { version = "30", default-features = false, features = ["dx12", "wgsl", "std"] }
-windows = { version = "0.62", features = ["UI_Composition", "UI_Composition_Desktop", "System", "Win32_Foundation", "Win32_System_WinRT", "Win32_System_WinRT_Composition"] }
+windows = { version = "0.62", features = ["UI_Composition", "UI_Composition_Desktop", "System", "Win32_Foundation", "Win32_System_WinRT", "Win32_System_WinRT_Composition", "Win32_UI_Shell", "Win32_System_Com"] }
 windows-numerics = "0.3"
 winreg = "0.55"
 tray-icon = "0.19"

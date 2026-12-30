@@ -310,6 +310,8 @@ use popup::Popups;
 mod text {
     pub const TITLE: f32 = 22.0;
     pub const HEADLINE: f32 = 15.0;
+    /// the name of the page, in the toolbar
+    pub const PAGE: f32 = 19.0;
     pub const BODY: f32 = 13.0;
     pub const CALLOUT: f32 = 12.0;
     pub const FOOTNOTE: f32 = 11.0;
@@ -1255,6 +1257,9 @@ pub struct FdmApp {
     last_downloads: Vec<Download>,
     details_id: Option<DownloadId>,
     os_checked: Option<Instant>,
+    /// Overall progress on the app's taskbar button (None: not tried yet; Some(None): Windows refused).
+    #[cfg(windows)]
+    taskbar: Option<Option<crate::platform::TaskbarProgress>>,
     #[cfg(feature = "shots")]
     shot: crate::shots::Shot,
 }
@@ -1450,6 +1455,8 @@ impl FdmApp {
             last_downloads: Vec::new(),
             details_id: None,
             os_checked: None,
+            #[cfg(windows)]
+            taskbar: None,
             #[cfg(feature = "shots")]
             shot: Default::default(),
         }
@@ -1521,7 +1528,17 @@ impl FdmApp {
     /// Reads links from a text file (one per line) into a new download sheet.
     fn add_from_file(&mut self) {
         let Some(p) = rfd::FileDialog::new().add_filter("Text files", &["txt", "csv", "list"]).pick_file() else { return };
-        match std::fs::read_to_string(&p) {
+        self.add_links_in(&p);
+    }
+
+    /// Opens the New Download sheet with every link found in a text file.
+    fn add_links_in(&mut self, p: &Path) {
+        // a list of links is small: anything large is not one, and must not be read into memory
+        if std::fs::metadata(p).is_ok_and(|m| m.len() > 4 * 1024 * 1024) {
+            self.toast("That file is too large to be a list of links");
+            return;
+        }
+        match std::fs::read_to_string(p) {
             Ok(text) => {
                 let links: Vec<&str> = text.lines().map(str::trim).filter(|l| l.starts_with("http://") || l.starts_with("https://") || l.starts_with("ftp://")).collect();
                 if links.is_empty() {
@@ -2089,6 +2106,13 @@ impl eframe::App for FdmApp {
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::O)) {
             self.add_from_file();
         }
+        // A text file of links dropped on the window.
+        let dropped: Option<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().next().map(|f| f.path().to_path_buf()));
+        if let Some(p) = dropped {
+            if self.add.is_none() {
+                self.add_links_in(&p);
+            }
+        }
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::Comma)) {
             self.view = View::Settings;
         }
@@ -2145,6 +2169,29 @@ impl eframe::App for FdmApp {
         if downloads.iter().any(|d| d.status.is_active()) {
             ctx.request_repaint_after(Duration::from_millis(1000));
         }
+        // ---- overall progress on the taskbar button ----
+        #[cfg(windows)]
+        if !self.hidden {
+            let hwnd = MAIN_WINDOW.load(AtOrd::Relaxed);
+            if hwnd != 0 {
+                let bar = self.taskbar.get_or_insert_with(crate::platform::TaskbarProgress::new);
+                if let Some(bar) = bar {
+                    let running: Vec<&Download> = downloads.iter().filter(|d| d.status.is_active()).collect();
+                    let (done, all) = running.iter().filter_map(|d| d.total.map(|t| (d.shown(), t))).fold((0u64, 0u64), |a, b| (a.0 + b.0, a.1 + b.1));
+                    let show = if running.is_empty() {
+                        crate::platform::Progress::None
+                    } else if all == 0 {
+                        crate::platform::Progress::Busy
+                    } else {
+                        crate::platform::Progress::Part((done as f64 * 1000.0 / all as f64) as u16)
+                    };
+                    bar.set(hwnd, show);
+                }
+            }
+        }
+
+        // A pop-up window shares this layer's name and with it any scale set on it: never draw this window scaled.
+        ctx.set_transform_layer(ui.layer_id(), TSTransform::IDENTITY);
 
         // ---- sidebar ----
         // A full-height sidebar flush with the window edges, a hairline against the content.
@@ -2202,11 +2249,11 @@ impl eframe::App for FdmApp {
         // ---- main content ----
         egui::CentralPanel::default()
             // the content pane is opaque and carries the right-hand corners (unless the details pane does)
-            .frame(egui::Frame::new().fill(pal.bg).corner_radius(CornerRadius { nw: 0, sw: 0, ne: if k > 0.02 { 0 } else { corner }, se: if k > 0.02 { 0 } else { corner } }).inner_margin(Margin { left: space::XL as i8, right: space::XL as i8, top: (space::BAND_CENTRE - 18.0) as i8, bottom: 0 }))
+            .frame(egui::Frame::new().fill(pal.bg).corner_radius(CornerRadius { nw: 0, sw: 0, ne: if k > 0.02 { 0 } else { corner }, se: if k > 0.02 { 0 } else { corner } }).inner_margin(Margin { left: space::XL as i8, right: (space::XL - GUTTER) as i8, top: (space::BAND_CENTRE - 18.0) as i8, bottom: 0 }))
             .show(ui, |ui| {
                 // The toolbar is the title bar. It floats: the page scrolls under its glass.
                 let top = ui.max_rect().top() - (space::BAND_CENTRE - 18.0);
-                let band = Rect::from_min_max(pos2(ui.max_rect().left() - space::XL, top), pos2(ui.max_rect().right() + space::XL, top + space::BAND));
+                let band = Rect::from_min_max(pos2(ui.max_rect().left() - space::XL, top), pos2(ui.max_rect().right() + space::XL - GUTTER, top + space::BAND));
                 let corner_ne = if k > 0.02 { 0 } else { corner };
                 // Switching pages cross-fades with a small rise.
                 let page = anim::appear(ui.ctx(), egui::Id::unique(("fdm-page", self.view.title())), 0.18, STANDARD);
@@ -2232,7 +2279,7 @@ impl eframe::App for FdmApp {
                     under.set_clip_rect(Rect::from_min_max(band.min, pos2(band.right(), content.bottom())));
                     self.list(&mut under, &pal, &downloads, &settings, &mut actions);
                     toolbar_glass(ui, &pal, band, corner_ne);
-                    self.header(ui, &pal, &downloads, queue_paused, reserve);
+                    self.header(ui, &pal, &downloads, queue_paused, reserve + GUTTER);
                 }
             });
 
@@ -2259,15 +2306,34 @@ impl eframe::App for FdmApp {
                 let inn = anim::appear(&ctx, egui::Id::unique(("toast-in", msg)), 0.4, SHEET);
                 let a = inn * (left / 0.25).min(1.0);
                 let dy = 18.0 - 22.0 * (1.0 - a) * anim::shift();
-                egui::Area::new(egui::Id::unique("toast")).order(egui::Order::Tooltip).fade_in(false).anchor(Align2::CENTER_TOP, vec2(107.0, dy)).show(&ctx, |ui| {
+                // A pane of glass like the menus, with a symbol that says what kind of news it is.
+                let low = msg.to_lowercase();
+                let mark = if low.starts_with("downloaded") || low.contains("copied") || low.starts_with("added") {
+                    Some((Ico::Check, pal.green_text))
+                } else if low.contains("fail") || low.contains("couldn't") || low.contains("could not") || low.starts_with("no ") {
+                    Some((Ico::Warn, pal.orange_text))
+                } else {
+                    None
+                };
+                egui::Area::new(egui::Id::unique("toast")).order(egui::Order::Tooltip).fade_in(false).interactable(false).anchor(Align2::CENTER_TOP, vec2(SIDEBAR_W / 2.0, dy)).show(&ctx, |ui| {
                     ui.multiply_opacity(a);
-                    egui::Frame::new()
-                        .fill(if pal.dark { Color32::from_rgb(58, 58, 62) } else { Color32::from_rgb(40, 40, 44) })
-                        .corner_radius(CornerRadius::same(18))
-                        .inner_margin(Margin::symmetric(16, 9))
-                        .shadow(Shadow { offset: [0, 4], blur: 16, spread: 0, color: Color32::from_black_alpha(50) })
-                        .multiply_with_opacity(a)
-                        .show(ui, |ui| ui.label(egui::RichText::new(msg).color(Color32::WHITE)));
+                    let under = ui.painter().with_clip_rect(Rect::EVERYTHING);
+                    let slot = under.add(egui::Shape::Noop);
+                    let inner = egui::Frame::new().inner_margin(Margin::symmetric(16, 9)).show(ui, |ui| {
+                        ui.set_max_width(460.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            if let Some((ico, col)) = mark {
+                                let (r, _) = ui.allocate_exact_size(vec2(16.0, 18.0), Sense::hover());
+                                paint_icon(ui.painter(), r.center(), 15.0, ico, col);
+                            }
+                            ui.add(egui::Label::new(egui::RichText::new(msg).font(regular(text::BODY)).color(pal.label)).wrap());
+                        });
+                    });
+                    let r = inner.response.rect;
+                    let round = (r.height() / 2.0).min(18.0) as u8;
+                    pane_shadow(&under, r, round, pal.dark, &popup::MENU);
+                    under.set(slot, glass_shape(&pal, Pane::Menu, r, CornerRadius::same(round), a));
                 });
                 if left < 0.3 {
                     ctx.request_repaint();
@@ -2329,8 +2395,7 @@ impl FdmApp {
             });
         }
         // The app title: under the traffic lights, or in their row when Windows buttons are used.
-        let title = if settings.window_buttons == 0 || !cfg!(windows) { ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::hover()).0 } else { bar };
-        ui.painter().text(pos2(title.left() + 8.0, title.center().y + 2.0), Align2::LEFT_CENTER, "Fast Download Manager", bold(text::HEADLINE), pal.label);
+        // No app name here: macOS sidebars have none, and it competed with the page title.
         ui.add_space(8.0);
         // The selection pill is painted underneath the items, and glides between them.
         let painter = ui.painter().clone();
@@ -2390,7 +2455,7 @@ impl FdmApp {
         if !on {
             return solid;
         }
-        if pal.dark { Color32::from_rgba_unmultiplied(30, 30, 34, 185) } else { Color32::from_rgba_unmultiplied(244, 244, 248, 210) }
+        if pal.dark { Color32::from_rgba_unmultiplied(30, 30, 34, 208) } else { Color32::from_rgba_unmultiplied(244, 244, 248, 210) }
     }
 
     fn sidebar_lists(&mut self, ui: &mut Ui, pal: &Pal, downloads: &[Download]) {
@@ -2448,22 +2513,23 @@ impl FdmApp {
                 }
             }
             let speed: f64 = downloads.iter().filter(|d| d.status.is_active()).map(|d| d.speed).sum();
-            ui.horizontal(|ui| {
-                ui.add_space(8.0);
-                let txt = if speed > 0.0 { format!("↓ {}/s", fmt_bytes(speed as u64)) } else { "Idle".into() };
-                ui.label(egui::RichText::new(txt).font(bold(text::BODY)).color(pal.label));
-            });
-            ui.horizontal(|ui| {
-                ui.add_space(8.0);
-                let t = if settings.speed_limit_kib > 0 {
-                    format!("Limited to {}/s", fmt_bytes(settings.speed_limit_kib * 1024))
-                } else {
-                    "No speed limit".into()
-                };
-                ui.label(egui::RichText::new(t).font(regular(text::CALLOUT)).color(pal.secondary));
-            });
+            let running = downloads.iter().any(|d| d.status.is_active());
+            let txt = if speed > 0.0 { format!("{}/s", fmt_bytes(speed as u64)) } else if running { "Starting…".into() } else { "Idle".into() };
+            let t = if settings.speed_limit_kib > 0 {
+                format!("Limited to {}/s", fmt_bytes(settings.speed_limit_kib * 1024))
+            } else {
+                "No speed limit".into()
+            };
+            let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::hover());
+            let p = ui.painter();
+            p.hline(r.left() + 8.0..=r.right() - 8.0, r.top(), Stroke::new(1.0, alpha(pal.label, if pal.dark { 0.09 } else { 0.08 })));
+            let dot = pos2(r.left() + 18.0, r.top() + 25.0);
+            p.circle_filled(dot, 11.0, alpha(if running { pal.accent } else { pal.label }, if running { 0.18 } else { 0.07 }));
+            paint_icon(p, dot, 12.0, Ico::Down, if running { pal.accent } else { pal.secondary });
+            p.text(pos2(r.left() + 36.0, r.top() + 17.0), Align2::LEFT_CENTER, txt, bold(text::BODY), pal.label);
+            p.text(pos2(r.left() + 36.0, r.top() + 33.0), Align2::LEFT_CENTER, t, regular(text::FOOTNOTE), pal.secondary);
         }
-        ui.add_space(6.0);
+        ui.add_space(4.0);
         if self
             .side_item(ui, pal, "Settings", (Ico::Gear, pal.accent), 0, self.view == View::Settings)
             .clicked()
@@ -2522,11 +2588,11 @@ impl FdmApp {
         let (band, _) = ui.allocate_exact_size(vec2(w, 36.0), Sense::hover());
         // the title keeps its own width, so it is not cut off when the details pane narrows the page
         let natural = |t: &str, f: FontId| ui.painter().layout_no_wrap(t.to_string(), f, pal.label).size().x;
-        let title_w = (natural(self.view.title(), bold(text::HEADLINE)).max(natural(&count, regular(text::FOOTNOTE))) + 14.0).min(180.0);
-        let title = elided(ui, self.view.title(), bold(text::HEADLINE), pal.label, title_w - 8.0);
+        let title_w = (natural(self.view.title(), display(text::PAGE)).max(natural(&count, regular(text::FOOTNOTE))) + 14.0).min(180.0);
+        let title = elided(ui, self.view.title(), display(text::PAGE), pal.label, title_w - 8.0);
         let sub = elided(ui, &count, regular(text::FOOTNOTE), pal.secondary, title_w - 8.0);
-        ui.painter().galley(pos2(band.left(), band.center().y - 16.0), title, pal.label);
-        ui.painter().galley(pos2(band.left(), band.center().y + 2.0), sub, pal.secondary);
+        ui.painter().galley(pos2(band.left(), band.center().y - 18.0), title, pal.label);
+        ui.painter().galley(pos2(band.left(), band.center().y + 5.0), sub, pal.secondary);
         let room = w - title_w;
         // Search gives way first; if the tools still don't fit (details pane open in a small window), the least
         // needed ones are left out rather than drawn over the title.
@@ -2750,7 +2816,7 @@ impl FdmApp {
         ];
         let selected: Vec<String> = settings.networks.clone();
         let live = tiles.iter().filter(|t| t.4 > 1.0).count();
-        let w = ui.available_width() - 12.0;
+        let w = ui.available_width() - 3.0;
         let h1 = 122.0;
         let (rect, _) = ui.allocate_exact_size(vec2(w, h1), Sense::hover());
         let left_w = (w * 0.38).floor().clamp(130.0, 280.0);
@@ -2768,6 +2834,20 @@ impl FdmApp {
         if live >= 2 {
             paint_combined(ui.ctx(), &p, pos2(left.left() + 18.0 + tw + 10.0, left.top() + 21.0), pal.accent, false);
         }
+        // how many are running and when they will all be done
+        if !active.is_empty() {
+            let left_bytes: u64 = active.iter().filter_map(|d| d.total.map(|t| t.saturating_sub(d.shown()))).sum();
+            let known = active.iter().all(|d| d.total.is_some());
+            let mut note = format!("{} active", active.len());
+            if known && total >= 1.0 {
+                note.push_str(&format!(" · {}", fmt_eta((left_bytes as f64 / total) as u64)));
+            }
+            let room = left.right() - 14.0 - (left.left() + 18.0 + tw + if live >= 2 { 44.0 } else { 10.0 });
+            if room > 60.0 {
+                let g = elided(ui, &note, regular(text::FOOTNOTE), pal.secondary, room);
+                p.galley(pos2(left.right() - 14.0 - g.size().x, left.top() + 15.0), g, pal.secondary);
+            }
+        }
         let (num, unit) = {
             let s = fmt_bytes(total as u64);
             match s.rsplit_once(' ') {
@@ -2781,16 +2861,36 @@ impl FdmApp {
         p.text(pos2(left.left() + 18.0 + nw + 5.0, left.top() + 58.0), Align2::LEFT_CENTER, unit, regular(text::CALLOUT), pal.secondary);
         // sparkline of the last 60 seconds
         let gr = Rect::from_min_max(pos2(left.left() + 18.0, left.top() + 78.0), pos2(left.right() - 18.0, left.bottom() - 14.0));
-        if self.speed_hist.len() >= 2 && gr.width() > 20.0 {
-            let max = self.speed_hist.iter().cloned().fold(1.0_f32, f32::max) * 1.15;
-            let n = self.speed_hist.len();
-            let pts: Vec<Pos2> = self
-                .speed_hist
-                .iter()
-                .enumerate()
-                .map(|(i, v)| pos2(gr.right() - gr.width() * (n - 1 - i) as f32 / 59.0, gr.bottom() - gr.height() * (v / max).clamp(0.0, 1.0)))
-                .collect();
-            p.add(egui::Shape::line(pts, Stroke::new(2.0, pal.accent)));
+        if gr.width() > 20.0 {
+            // the base line is always there, so an idle card does not look unfinished
+            p.hline(gr.x_range(), gr.bottom(), Stroke::new(1.0, alpha(pal.label, if pal.dark { 0.10 } else { 0.08 })));
+            let peak = self.speed_hist.iter().cloned().fold(0.0_f32, f32::max);
+            if self.speed_hist.len() >= 2 && peak > 0.0 {
+                let max = peak.max(1.0) * 1.15;
+                let n = self.speed_hist.len();
+                let pts: Vec<Pos2> = self
+                    .speed_hist
+                    .iter()
+                    .enumerate()
+                    .map(|(i, v)| pos2(gr.right() - gr.width() * (n - 1 - i) as f32 / 59.0, gr.bottom() - (gr.height() - 2.0) * (v / max).clamp(0.0, 1.0)))
+                    .collect();
+                // a soft fill under the line, fading to nothing at the base
+                let mut mesh = egui::Mesh::default();
+                for q in &pts {
+                    let t = ((gr.bottom() - q.y) / gr.height()).clamp(0.0, 1.0);
+                    mesh.colored_vertex(*q, alpha(pal.accent, 0.10 + 0.22 * t));
+                    mesh.colored_vertex(pos2(q.x, gr.bottom()), alpha(pal.accent, 0.0));
+                }
+                for i in 0..pts.len() as u32 - 1 {
+                    mesh.add_triangle(2 * i, 2 * i + 1, 2 * i + 2);
+                    mesh.add_triangle(2 * i + 1, 2 * i + 2, 2 * i + 3);
+                }
+                p.add(egui::Shape::mesh(mesh));
+                p.add(egui::Shape::line(pts.clone(), Stroke::new(2.0, pal.accent)));
+                if let Some(q) = pts.last() {
+                    p.circle_filled(*q, 3.0, pal.accent);
+                }
+            }
         }
 
         // ---- networks: click a row to use it for combining ----
@@ -2870,7 +2970,7 @@ impl FdmApp {
     fn list(&mut self, ui: &mut Ui, pal: &Pal, downloads: &[Download], settings: &Settings, actions: &mut Vec<Action>) {
         let sort = (settings.sort, settings.sort_reverse);
         // the list starts below the floating toolbar
-        const LEAD: f32 = space::BAND + 4.0;
+        const LEAD: f32 = space::BAND + 10.0;
         let area = ui.max_rect();
         let q = self.search.to_lowercase();
         let mut items: Vec<&Download> = downloads
@@ -2978,7 +3078,7 @@ impl FdmApp {
             for (i, (d, f, leaving)) in entries.iter().enumerate() {
                 if head(i) > 0.0 {
                     let name = if section(d) { "Completed" } else { "In Progress" };
-                    ui.painter().text(all.min + vec2(14.0, y + 19.0), Align2::LEFT_CENTER, name, bold(text::BODY), pal.secondary);
+                    ui.painter().text(all.min + vec2(14.0, y + 19.0), Align2::LEFT_CENTER, name, bold(text::HEADLINE), pal.label);
                     if i == 0 {
                         let r = Rect::from_min_size(pos2(all.right() - 176.0, all.top() + y + 4.0), vec2(170.0, 28.0));
                         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r).layout(egui::Layout::right_to_left(egui::Align::Center)));
@@ -3094,11 +3194,15 @@ fn status_line(d: &Download) -> String {
 const ROW_H: f32 = 84.0;
 const INSPECTOR_W: f32 = 312.0;
 const SIDEBAR_W: f32 = 232.0;
+/// Room a page list keeps on its right for the scroll bar (its 9 pt, plus 3).
+const GUTTER: f32 = 12.0;
 
-/// The window's corner radius: Windows' own 8 px (its shadow is rounded to match), square when it fills the screen.
-/// (macOS and Linux draw their own frame.)
+/// The corner radius of the app's own fills: none, the system rounds the window.
 fn window_corner(ctx: &egui::Context) -> u8 {
-    if !cfg!(windows) || ctx.input(|i| i.viewport().maximized.unwrap_or(false)) { 0 } else { 8 }
+    // Windows 11 rounds the window itself; rounding the fills and the blur again left an inset panel with a see-through
+    // strip around the sidebar, as wide as the corner.
+    let _ = ctx;
+    0
 }
 
 /// Is this download currently pulling data over two or more networks at once?
@@ -3248,7 +3352,7 @@ fn row(ui: &mut Ui, pal: &Pal, d: &Download, ends: (bool, bool), picked: &[Downl
     };
     let n_btn = btns.len() + 1;
     let btn_w = 36.0;
-    let right = rect.right() - 12.0 - n_btn as f32 * btn_w;
+    let right = rect.right() - 14.0 - n_btn as f32 * btn_w;
     let mut clicked_button = false;
     {
         let mut x = right;
@@ -3258,7 +3362,9 @@ fn row(ui: &mut Ui, pal: &Pal, d: &Download, ends: (bool, bool), picked: &[Downl
         let show = hovered || selected || resp.has_focus() || focus.is_some_and(|f| ids.contains(&f));
         let a = anim::tween(ui.ctx(), resp.id.with("btns"), show as u8 as f32, 0.18, STANDARD);
         for (i, (ico, tip, act, tint)) in all.enumerate() {
-            let r = Rect::from_center_size(pos2(x + btn_w / 2.0, rect.center().y), vec2(32.0, 32.0));
+            // the main button ends the row, level with the cards' own padding; the others come in on its left
+            let _ = x;
+            let r = Rect::from_center_size(pos2(rect.right() - 16.0 - 16.0 - i as f32 * btn_w, rect.center().y), vec2(32.0, 32.0));
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r));
             // Refresh symbols stay plain grey; other main buttons sit on an accent disc.
             let refresh = matches!(ico, Ico::Retry | Ico::Restart);
@@ -3289,7 +3395,7 @@ fn row(ui: &mut Ui, pal: &Pal, d: &Download, ends: (bool, bool), picked: &[Downl
     // text
     let tx = badge.right() + 14.0;
     let tw = (right - tx - 12.0).max(40.0);
-    let name = elided(ui, &d.file_name, bold(text::HEADLINE), pal.label, tw);
+    let name = elided(ui, &d.file_name, bold(text::BODY), pal.label, tw);
     let has_bar = !matches!(d.status, Status::Completed | Status::Failed);
     let top = if has_bar { rect.top() + 12.0 } else { rect.top() + 21.0 };
     p.galley(pos2(tx, top), name, pal.label);
@@ -3506,21 +3612,30 @@ fn details(ui: &mut Ui, pal: &Pal, d: &Download, actions: &mut Vec<Action>) {
         });
         ui.add_space(12.0);
 
-        if d.status == Status::Completed {
-            if mac_button(ui, pal, "Open", MacBtn::Plain).clicked() {
-                actions.push(Action::Open(d.final_path()));
+        // two to a row, so the facts below start higher up
+        let completed = d.status == Status::Completed;
+        ui.columns(2, |c| {
+            if completed {
+                if mac_button(&mut c[0], pal, "Open", MacBtn::Plain).clicked() {
+                    actions.push(Action::Open(d.final_path()));
+                }
+                if mac_button(&mut c[1], pal, "Show in Folder", MacBtn::Plain).clicked() {
+                    actions.push(Action::Reveal(d.final_path()));
+                }
+            } else {
+                if d.status.is_active() {
+                    if mac_button(&mut c[0], pal, "Pause", MacBtn::Plain).clicked() {
+                        actions.push(Action::Pause(d.id));
+                    }
+                } else if mac_button(&mut c[0], pal, if d.status == Status::Failed { "Retry" } else { "Resume" }, MacBtn::Plain).clicked() {
+                    actions.push(Action::Start(d.id));
+                }
+                if mac_button(&mut c[1], pal, "Copy Link", MacBtn::Plain).clicked() {
+                    actions.push(Action::CopyUrl(d.url.clone()));
+                }
             }
-            if mac_button(ui, pal, "Show in Folder", MacBtn::Plain).clicked() {
-                actions.push(Action::Reveal(d.final_path()));
-            }
-        } else if d.status.is_active() {
-            if mac_button(ui, pal, "Pause", MacBtn::Plain).clicked() {
-                actions.push(Action::Pause(d.id));
-            }
-        } else if mac_button(ui, pal, if d.status == Status::Failed { "Retry" } else { "Resume" }, MacBtn::Plain).clicked() {
-            actions.push(Action::Start(d.id));
-        }
-        if mac_button(ui, pal, "Copy Link", MacBtn::Plain).clicked() {
+        });
+        if completed && mac_button(ui, pal, "Copy Link", MacBtn::Plain).clicked() {
             actions.push(Action::CopyUrl(d.url.clone()));
         }
 
@@ -3539,10 +3654,14 @@ fn details(ui: &mut Ui, pal: &Pal, d: &Download, actions: &mut Vec<Action>) {
                 let x1 = bar.left() + bar.width() * (s.pos.min(s.end) as f32 / tot);
                 if x1 > x0 {
                     let col = if d.status.is_active() { pal.accent } else { pal.tertiary };
-                    ui.painter().rect_filled(Rect::from_x_y_ranges(x0..=x1, bar.y_range()), 0.0, col);
+                    // the ends follow the round track
+                    let (l, r) = (if x0 <= bar.left() + 0.5 { 4 } else { 0 }, if x1 >= bar.right() - 0.5 { 4 } else { 0 });
+                    ui.painter().rect_filled(Rect::from_x_y_ranges(x0..=x1, bar.y_range()), CornerRadius { nw: l, sw: l, ne: r, se: r }, col);
                 }
                 // segment boundary tick
-                ui.painter().line_segment([pos2(x0, bar.top()), pos2(x0, bar.bottom())], Stroke::new(1.0, pal.card));
+                if x0 > bar.left() + 1.0 {
+                    ui.painter().line_segment([pos2(x0, bar.top()), pos2(x0, bar.bottom())], Stroke::new(1.0, pal.card));
+                }
             }
         }
 
@@ -4293,6 +4412,29 @@ impl FdmApp {
                 }
             });
         }
+        // Return opens a finished file and Space pauses or resumes, as long as no button holds the keyboard.
+        if !self.selected.is_empty() && ctx.memory(|m| m.focused()).is_none() {
+            let picked: Vec<Download> = self.last_downloads.iter().filter(|d| self.selected.contains(&d.id)).cloned().collect();
+            if let [d] = &picked[..] {
+                if d.status == Status::Completed && key(egui::Modifiers::NONE, Key::Enter) {
+                    actions.push(Action::Open(d.final_path()));
+                }
+            }
+            if picked.iter().any(|d| d.status != Status::Completed) && key(egui::Modifiers::NONE, Key::Space) {
+                let any_running = picked.iter().any(|d| d.status.is_active() || d.status == Status::Queued);
+                for d in &picked {
+                    match d.status {
+                        Status::Completed => {}
+                        s if any_running => {
+                            if s.is_active() || s == Status::Queued {
+                                actions.push(Action::Pause(d.id));
+                            }
+                        }
+                        _ => actions.push(Action::Start(d.id)),
+                    }
+                }
+            }
+        }
         if !self.selected.is_empty() {
             if key(egui::Modifiers::NONE, Key::Delete) {
                 actions.push(Action::Delete(self.selected.clone()));
@@ -4318,7 +4460,7 @@ impl FdmApp {
         under.set_clip_rect(Rect::from_min_max(band.min, pos2(band.right(), content.bottom())));
         under.spacing_mut().scroll.fade.strength = 0.0;
         elastic(&mut under, "settings", |ui, en| egui::ScrollArea::vertical().auto_shrink([false, false]).scroll([false, en]).scroll_bar_rect(bar_area).show(ui, |ui| {
-            ui.add_space(space::BAND + 4.0);
+            ui.add_space(space::BAND + 10.0);
             ui.horizontal_top(|ui| {
             ui.add_space(indent);
             ui.vertical(|ui| {
@@ -4616,7 +4758,7 @@ impl FdmApp {
             });
         }));
         toolbar_glass(ui, pal, band, corner_ne);
-        ui.painter().text(pos2(content.left(), band.center().y), Align2::LEFT_CENTER, "Settings", bold(text::HEADLINE), pal.label);
+        ui.painter().text(pos2(content.left(), band.center().y), Align2::LEFT_CENTER, "Settings", display(text::PAGE), pal.label);
         if serde_json::to_string(&s).unwrap_or_default() != before {
             let mut st = self.engine.inner.state.lock();
             st.settings = s;

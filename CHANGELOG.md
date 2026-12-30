@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.4.1
+- Fixed the see-through strip around the sidebar: after a download pop-up closed, the main window could stay drawn slightly smaller than its frame, leaving a gap at its edges.
+- Fixed the same strip around the download pop-ups when the text size in Settings is not 100%.
+- The dark sidebar and pop-ups are a little more solid, so labels stay readable over a bright window.
+- The sidebar fills the window to its edges, and the toolbar, cards and list end on one right edge.
+- Clearer order of text: page title, then section titles, then file names. The sidebar no longer repeats the app name.
+- The taskbar button now shows how far along the downloads are.
+- The speed card says how many downloads are running and when they will all be done, and its graph is filled in.
+- In the list, the main button of each row sits at the right edge; the remove button appears beside it when you point at the row.
+- Press Return to open a finished download and Space to pause or resume the selected ones.
+- Drop a text file of links on the window to add them all.
+- Notices are a pane of glass with a symbol, and long ones wrap instead of running off the window.
+- The Info pane puts its buttons side by side, and the piece map has round ends.
+- Tidier sidebar status, more room under the toolbar, and Settings has the same title as the other pages.
+
 ## 0.4.0
 - New symbol set in the sidebar, toolbar and buttons, and a macOS-style clear button.
 - A video keeps its share of the speed limit while files download.

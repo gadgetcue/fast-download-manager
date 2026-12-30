@@ -81,9 +81,10 @@ fn popup_motion(ui: &mut Ui, shown: Option<f64>, out: Option<f64>) {
     let t = shown.map_or(0.0, |s| SHEET.at(((now - s) / 0.34) as f32));
     let o = out.map_or(0.0, |s| STANDARD.at(((now - s) / POP_OUT) as f32));
     ui.multiply_opacity((t * (1.0 - o)).clamp(0.0, 1.0));
-    let k = 1.0 - (0.04 * (1.0 - t) + 0.03 * o) * anim::shift();
-    let centre = card_rect(ui.ctx()).center();
-    ui.ctx().set_transform_layer(ui.layer_id(), scale_about(centre, k));
+    // No scaling. A layer's scale is shared by every window of the app, and this layer has the same name in all of
+    // them: a pop-up that closed part-way left the main window drawn smaller, with a see-through strip around it. The
+    // blur under the card cannot be scaled either, so a scaled card showed bare glass at its edges.
+    ui.ctx().set_transform_layer(ui.layer_id(), egui::emath::TSTransform::IDENTITY);
     if t < 1.0 || out.is_some() {
         ui.ctx().request_repaint();
     }
@@ -245,6 +246,24 @@ fn glass_for(hwnd: windows_sys::Win32::Foundation::HWND) {
     });
 }
 
+/// Keeps the blur exactly under the card as it is drawn: in the interface's own pixels, which include the text size
+/// from Settings (the screen's scale alone left a strip of bare glass around the card at any other text size).
+#[cfg(windows)]
+fn glass_follow(ctx: &egui::Context) {
+    let ppp = ctx.pixels_per_point();
+    let r = card_rect(ctx);
+    GLASS.with(|g| {
+        if let Some((_, b)) = g.borrow().as_ref() {
+            let (x0, y0) = ((r.left() * ppp).round(), (r.top() * ppp).round());
+            let (x1, y1) = ((r.right() * ppp).round(), (r.bottom() * ppp).round());
+            b.layout_card(x0, y0, x1 - x0, y1 - y0, radius::SHEET as f32 * ppp);
+        }
+    });
+}
+
+#[cfg(not(windows))]
+fn glass_follow(_: &egui::Context) {}
+
 #[cfg(windows)]
 fn glass_on() -> bool {
     GLASS.with(|g| g.borrow().is_some())
@@ -336,12 +355,13 @@ pub(super) fn card_highlight(p: &egui::Painter, r: Rect, corner: f32, dark: bool
 fn card(ui: &Ui, pal: &Pal) {
     let corner = if cfg!(windows) { radius::SHEET } else { 0 };
     let r = card_rect(ui.ctx());
+    glass_follow(ui.ctx());
     if EDGE > 0.0 {
         card_shadow(ui.painter(), r, corner as f32, pal.dark, &WINDOW);
     }
     // over the live blur the card is a tint; without it, solid
     let fill = if glass_on() {
-        if pal.dark { Color32::from_rgba_unmultiplied(30, 30, 34, 185) } else { Color32::from_rgba_unmultiplied(246, 246, 248, 234) }
+        if pal.dark { Color32::from_rgba_unmultiplied(30, 30, 34, 208) } else { Color32::from_rgba_unmultiplied(246, 246, 248, 234) }
     } else {
         pal.bg
     };
